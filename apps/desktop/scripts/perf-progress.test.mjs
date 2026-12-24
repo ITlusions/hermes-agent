@@ -79,6 +79,19 @@ describe('first useful progress timeline', () => {
     expect(generationDoneAt(log, 'mine')).toBe(1_003_000)
     expect(generationDoneAt(log, 'absent')).toBeNull()
   })
+
+  it('takes the latest completion when the same turn is logged again, as a retried answer is', () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+    const line = (turn, doneT) => JSON.stringify({ replay: 'answer', turn, done_t: doneT })
+    // A, B, A, C five times over: turn A is answered again each cycle, each time later.
+    const cycles = Array.from({ length: 5 }, (_, i) => [
+      line('A', 1000 + 10 * i), line('B', 1001 + 10 * i), line('A', 1002 + 10 * i), line('C', 1003 + 10 * i)
+    ]).flat()
+    writeFileSync(log, [...cycles, ''].join('\n'))
+
+    expect(generationDoneAt(log, 'A')).toBe(1_042_000)
+    expect(generationDoneAt(log, 'C')).toBe(1_043_000)
+  })
 })
 
 describe('busy workspace run validity', () => {

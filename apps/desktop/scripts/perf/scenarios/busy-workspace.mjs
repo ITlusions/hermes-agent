@@ -98,7 +98,8 @@ async function waitFor(cdp, expr, timeoutMs, label) {
 
 const threadHas = text => `(document.querySelector(${JSON.stringify(SELECTORS.threadContent)})?.innerText || '').includes(${JSON.stringify(text)})`
 
-// The model's own completion time for this run's tool-heavy turn (epoch ms), matched by turn id.
+// The model's own completion time for this run's tool-heavy turn (epoch ms), matched by turn id;
+// the latest line when a retried stream logged the turn again.
 function streamDoneAt(providerLog, turnId) {
   if (!providerLog || !existsSync(providerLog)) {
     return null
@@ -108,7 +109,7 @@ function streamDoneAt(providerLog, turnId) {
     .split('\n')
     .filter(line => line.trim())
     .map(line => JSON.parse(line))
-    .find(entry => entry.turn === turnId && entry.replay === 'long-code')
+    .findLast(entry => entry.turn === turnId && entry.replay === 'long-code')
 
   return done ? done.done_t * 1000 : null
 }

@@ -65,7 +65,8 @@ const recorder = (baseTurns, { evidence, answer }) => `(async () => {
   return true
 })()`
 
-// This turn's completion (epoch ms) from the provider log, matched by its own turn id.
+// This turn's completion (epoch ms) from the provider log, matched by its own turn id. A retried
+// answer request logs the same turn again; the latest line is the answer the window painted.
 export function generationDoneAt(providerLog, turnId) {
   if (!providerLog || !existsSync(providerLog)) {
     return null
@@ -75,7 +76,7 @@ export function generationDoneAt(providerLog, turnId) {
     .split('\n')
     .filter(line => line.trim())
     .map(line => JSON.parse(line))
-    .find(e => e.replay === 'answer' && e.turn === turnId)
+    .findLast(e => e.replay === 'answer' && e.turn === turnId)
 
   return entry ? entry.done_t * 1000 : null
 }
