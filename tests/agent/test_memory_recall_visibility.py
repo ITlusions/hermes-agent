@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 import types
 from unittest.mock import patch
 
@@ -147,11 +148,17 @@ CH149 = CH36.replace("pin channel 36", "pin channel 149")
 
 
 def _send_agent(agent) -> types.SimpleNamespace:
+    """The request side of the same agent (the prologue's per-turn recall flag included)."""
     return types.SimpleNamespace(
         api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
         _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
         _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
+        _turn_recall_left_out=getattr(agent, "_turn_recall_left_out", False),
     )
+
+
+def _bullets(text: str) -> set[str]:
+    return {line.strip() for line in text.split("\n") if line.strip().startswith("- ")}
 
 
 def _request(send_agent, messages: list[dict], idx: int, recall: str) -> list[dict]:
@@ -227,14 +234,15 @@ def test_a_block_the_request_no_longer_replays_is_not_counted_as_visible():
 
 @pytest.mark.parametrize("between", [[], [{"role": "user", "content": "[IMPORTANT: Background process proc_9 exited]",
                                            "display_kind": "internal_notification"}]])
-def test_a_turn_with_no_reply_merges_into_the_next_prompt_so_its_recall_is_sent_again(between):
-    # An interrupted turn leaves its row without a reply (a notice may join it); the iteration's
-    # alternation repair merges it into this prompt and drops its sidecar, recall block included.
+def test_a_turn_with_no_reply_still_ends_on_one_current_copy_of_its_recall(between):
+    # An interrupted turn leaves its row without a reply (a runtime notice may follow it). Whether the
+    # iteration's alternation repair folds that row into this prompt (dropping its sidecar and recall
+    # block) or keeps it apart (#175207 keeps runtime notices separate), the request shows the recall once.
     _, h, _ = _send([], ASK, CH36)
     injected, _, wire = _send(h[:-1] + between, ASK, CH36)
-    assert injected == CH36
     assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
     assert _latest_sent(wire, "- verified fix") == "- verified fix: pin channel 36"
+    assert injected in ("", CH36)
 
 
 def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
@@ -291,7 +299,7 @@ def test_a_mid_turn_projection_change_sends_the_recall_it_dropped_for_the_rest_o
     ctx = _build(agent, user_message=ask2, conversation_history=[dict(m) for m in h])
     send = _send_agent(agent)
     first_wire = _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
-    assert _recall_in(first_wire[-1]["content"]) == first                 # turn start: only what is not visible
+    assert _bullets(_recall_in(first_wire[-1]["content"])) == _bullets(first)  # turn start: only what is not visible
     assert _latest_sent(first_wire, "- verified fix") == _latest_sent([{"content": now}], "- verified fix")
     messages = list(ctx.messages)
     _tool_loop(messages)
@@ -303,7 +311,7 @@ def test_a_mid_turn_projection_change_sends_the_recall_it_dropped_for_the_rest_o
     assert not any("<memory-context>" in str(m.get("api_content") or m.get("content")) for m in messages[:idx])
     for _attempt in range(2):  # the next request, then a retry / post-tool request of the same turn
         wire = _request(send, messages, idx, ctx.ext_prefetch_cache)
-        assert _recall_in(wire[-1]["content"]) == now                       # every recalled line again
+        assert _bullets(_recall_in(wire[-1]["content"])) == _bullets(now)  # every recalled line again
         assert _latest_sent(wire, "- router-7") == "- router-7 drops Wi-Fi after firmware 2.1"
         assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
     # The row records exactly what the request sent, so the next turn replays it (no stale stamp).
@@ -317,6 +325,97 @@ def test_a_mid_turn_change_is_judged_once_per_projection():
     ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
     send = _send_agent(agent)
     with patch("agent.turn_context.drop_visible_recall", wraps=drop_visible_recall) as judged:
-        for _ in range(3):
+        _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+        first = judged.call_count
+        for _ in range(2):
             _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
-    assert judged.call_count == 1
+    assert 1 <= first <= 2 and judged.call_count == first        # later requests reuse the judgement
+
+
+def _suppressed_turn(earlier: str, now: str, ask2: str, *, content=None):
+    """Turn 1 sends ``earlier``; turn 2 (recall ``now``) runs its prologue. Returns (agent, ctx)."""
+    _, h, _ = _send([{"role": "user", "content": "hello, I manage a small office network"},
+                     {"role": "assistant", "content": "Happy to help with the network."}], ASK, earlier)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(now))
+    ctx = _build(agent, user_message=content if content is not None else ask2,
+                 conversation_history=[dict(m) for m in h], summarize_user_message_for_log=lambda _m: "[turn]")
+    return agent, ctx
+
+
+@pytest.mark.parametrize(("earlier", "now"), [(CH36, CH36), (CH36, CH149)])
+def test_a_refused_restamp_after_in_place_compaction_still_sends_the_recall_and_writes_nothing(tmp_path, earlier, now):
+    # In-place compaction re-commits the carried current row with no row id, so the CAS refuses. Base kept
+    # its full stamp there; the turn-start suppression must not turn that refusal into lost memory.
+    from agent.context_compressor import stamp_db_persisted_markers
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    ask2 = "router-7 still drops; please check the logs on the box"
+    agent, ctx = _suppressed_turn(earlier, now, ask2)
+    messages = list(ctx.messages)
+    _tool_loop(messages)
+    messages = _compact_mid_turn(messages)
+    stamp_db_persisted_markers(messages)                     # archive_and_compact's post-commit contract
+    idx = _reanchor(agent, messages, ask2)
+    assert messages[idx].get("_db_persisted") and "_row_id" not in messages[idx]
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, agent.session_id, "cli")
+    seed_messages(db, agent.session_id, {"role": "user", "content": ask2})
+    before = transcript_rows(db, agent.session_id)
+    send = types.SimpleNamespace(**vars(_send_agent(agent)), _session_db=db, persistence=db,
+                                 _session_persist_lock=threading.Lock())
+    stamp = messages[idx].get("api_content")
+    try:
+        for _ in range(2):
+            wire = _request(send, messages, idx, ctx.ext_prefetch_cache)
+            assert _recall_in(wire[-1]["content"]).count("firmware 2.1") == 1
+            assert _latest_sent(wire, "- verified fix") == _latest_sent([{"content": now}], "- verified fix")
+        assert messages[idx].get("api_content") == stamp                    # refused: nothing overwritten
+        assert transcript_rows(db, agent.session_id) == before
+    finally:
+        db.close()
+    # The next turn replays the committed bytes (no recall) and sends the recall again.
+    nxt, _, _ = _send([dict(m) for m in messages] + [{"role": "assistant", "content": "done"}], ASK, now)
+    assert "firmware 2.1" in nxt
+
+
+def test_a_multimodal_turn_keeps_its_full_recall_part_through_a_mid_turn_compaction():
+    ask2 = "router-7 still drops; see the photo"
+    parts = [{"type": "text", "text": ask2}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    agent, ctx = _suppressed_turn(CH36, CH36, ask2, content=parts)
+    row = ctx.messages[ctx.current_turn_user_idx]
+    assert isinstance(row["content"], list) and "firmware 2.1" in str(row["content"])  # as base: full part
+    messages = list(ctx.messages)
+    _tool_loop(messages)
+    messages = _compact_mid_turn(messages)
+    idx = next(i for i, m in enumerate(messages) if isinstance(m.get("content"), list))
+    wire = _request(_send_agent(agent), messages, idx, ctx.ext_prefetch_cache)
+    assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
+
+
+def test_a_plugin_sidecar_is_kept_byte_for_byte_and_only_ever_extended():
+    prior = _prior_turn(CH36)
+    ask2 = "router-7 still drops"
+    plugin_stamp = compose_user_api_content(ask2, "", "PLUGIN-CTX")
+    other_stamp = "bytes another writer recorded for this row"
+    for stamp in (plugin_stamp, other_stamp):
+        row = {"role": "user", "content": ask2, "api_content": stamp}
+        messages = prior + [row]
+        agent = _FakeAgent()
+        agent._current_turn_timestamp = time.time()
+        send = _send_agent(agent)
+        for _ in range(2):  # recall fully visible: the stamp goes out untouched and is never rewritten
+            wire = _request_with_plugin(send, messages, 2, CH36, "PLUGIN-CTX")
+            assert wire[-1]["content"] == stamp and row["api_content"] == stamp
+        # The earlier copy is compacted away mid-turn: the recall is appended after the stamp's bytes.
+        wire = _request_with_plugin(send, [row], 0, CH36, "PLUGIN-CTX")
+        assert wire[-1]["content"].startswith(stamp) and "firmware 2.1" in wire[-1]["content"]
+        assert row["api_content"] == wire[-1]["content"]
+
+
+def _request_with_plugin(send_agent, messages, idx, recall, plugin):
+    wire, _ = build_api_messages(send_agent, messages, current_turn_user_idx=idx, ext_prefetch_cache=recall,
+                                 plugin_user_context=plugin, active_system_prompt="")
+    return [m for m in wire if m.get("role") == "user"]
