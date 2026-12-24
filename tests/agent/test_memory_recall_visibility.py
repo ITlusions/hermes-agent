@@ -498,11 +498,13 @@ def test_a_stamped_multi_line_fact_is_not_appended_again_after_a_splice():
 
 def test_a_pasted_recall_block_is_the_users_text_not_recall_the_model_has():
     pasted = "a log I found:\n" + (compose_user_api_content("", CH36, "") or "").lstrip()
-    other = "## Other notes\n- the office printer is on floor 2"
-    for row in ({"role": "user", "content": pasted},                                                    # no sidecar
-                {"role": "user", "content": pasted, "api_content": compose_user_api_content(pasted, other, "")}):  # stamped
-        injected, _, _ = _send([row, {"role": "assistant", "content": "noted"}], ASK, CH36)
-        assert injected == CH36
+    injected, _, _ = _send([{"role": "user", "content": pasted}, {"role": "assistant", "content": "noted"}], ASK, CH36)
+    assert injected == CH36                                     # a row without a sidecar
+    # A stamped row: only the block Hermes injected (one fact) counts; the pasted copy suppresses nothing.
+    one_fact = "## Device notes\n- router-7 drops Wi-Fi after firmware 2.1"
+    row = {"role": "user", "content": pasted, "api_content": compose_user_api_content(pasted, one_fact, "")}
+    injected, _, _ = _send([row, {"role": "assistant", "content": "noted"}], ASK, CH36)
+    assert injected == "## Device notes\n- verified fix: pin channel 36"
 
 
 class _Status(list):
