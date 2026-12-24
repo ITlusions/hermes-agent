@@ -124,8 +124,8 @@ class LineageRepository(Protocol):
         """Whether ``child``, a row the caller already read, continues its parent: it has a parent, is neither ``tool``-sourced nor a branch, delegate or reset child of it (a config marker naming the parent), and the parent row ended by compression. Reads only the parent row; a missing parent is False."""
         ...
 
-    def resolve_resume_target(self, session_id: SessionId) -> SessionId:
-        """The session a resume loads: the tip, then the deepest session below it through non-fork children that holds rows. Never raises: a failure returns the id resolved so far."""
+    def resolve_resume_target(self, session_id: SessionId, *, strict: bool = False) -> SessionId:
+        """The session a resume loads: the tip, then the deepest session below it through non-fork children that holds rows. Best-effort by default (returns the id resolved so far on read error); ``strict=True`` propagates store failures."""
         ...
 
     def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:

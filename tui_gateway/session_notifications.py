@@ -5,6 +5,7 @@ desktop UI wiring, HUD surface note. Bodies are rebound onto server.py's globals
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from typing import Any
 
 from .method_ctx import bind_module
@@ -15,6 +16,11 @@ _workdir_owner_db: Any
 _WORKDIR_DB_OPEN_FAILED: Any
 _db_error: Any
 logger: Any
+
+# Per-routing-attempt lineage cache keyed by (id(session), evt_key) so _notification_event_belongs_elsewhere
+# and _session_owns_notification_event share one lookup without changing their 3-arg signatures.
+_NOTIF_LINEAGE_CACHE: contextvars.ContextVar[dict[tuple[int, str], str | None] | None] = contextvars.ContextVar(
+    "_notif_lineage_cache", default=None)
 
 
 def _notif_locked_sessions(fn, default):
@@ -43,12 +49,21 @@ def _notif_live_session_matches(keys, exclude: dict | None = None) -> bool:
         False)
 
 
+def _notif_profile_home_key(session: dict) -> str:
+    home = str(session.get("profile_home") or "")
+    if not home:
+        return ""
+    from hermes_constants import hermes_home_key
+    return hermes_home_key(home)
+
+
 def _notif_live_profile_sibling(session: dict) -> bool:
     """Another non-finalized live session on ``session``'s profile store, the only place its continuation can live.
-    Defaults True if the registry cannot be read so callers fail closed rather than skipping the lineage check."""
-    home = str(session.get("profile_home") or "")
+    Compares resolved profile home keys (so symlinked profile names match the same store) and defaults True if the
+    registry cannot be read so callers fail closed rather than skipping the lineage check."""
+    home = _notif_profile_home_key(session)
     return _notif_locked_sessions(
-        lambda ss: any(s is not session and not s.get("_finalized") and str(s.get("profile_home") or "") == home
+        lambda ss: any(s is not session and not s.get("_finalized") and _notif_profile_home_key(s) == home
                        for s in ss.values()),
         True)
 
@@ -60,17 +75,28 @@ def _notif_resolve_event_key(evt_key: str, session: dict, current_keys: set) -> 
     lineage, not "no continuation": None when ``evt_key`` is this session's own key and a live sibling
     could be its tip (a stale parent tab must not take the tip's event); an intentional no-store context
     (``_db_error is None``) and the sole live tab on its profile still claim their own key."""
+    cache = _NOTIF_LINEAGE_CACHE.get()
+    cache_key = (id(session), evt_key)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     if evt_key in current_keys and not _notif_live_profile_sibling(session):
-        return evt_key
-    try:
-        with _workdir_owner_db(session, "failed to open profile db for notification lineage") as db, \
-                _persistence_for(db) as persistence:
-            if db is _WORKDIR_DB_OPEN_FAILED or (persistence is None and _db_error is not None):
-                return None if evt_key in current_keys else evt_key
-            return (persistence.lineage.resolve_resume_target(evt_key) if persistence is not None else evt_key) or evt_key
-    except Exception:  # every poller retries each pass: debug, or a locked store floods the log
-        logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)
-        return None if evt_key in current_keys else evt_key
+        result: str | None = evt_key
+    else:
+        try:
+            with _workdir_owner_db(session, "failed to open profile db for notification lineage") as db, \
+                    _persistence_for(db) as persistence:
+                if db is _WORKDIR_DB_OPEN_FAILED or (persistence is None and _db_error is not None):
+                    result = None if evt_key in current_keys else evt_key
+                elif persistence is None:
+                    result = evt_key
+                else:
+                    result = persistence.lineage.resolve_resume_target(evt_key, strict=True) or evt_key
+        except Exception:  # every poller retries each pass: debug, or a locked store floods the log
+            logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)
+            result = None if evt_key in current_keys else evt_key
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 def _notification_event_belongs_elsewhere(sid: str, session: dict, evt: dict) -> bool:
@@ -742,14 +768,24 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
     queue = registry.completion_queue
     evt_type, is_delegation = evt.get("type", "completion"), evt.get("type") == "async_delegation"
     from terminal_backends.hosted_scope import event_visible
-    if not event_visible(evt) or not owned and _notification_event_belongs_elsewhere(sid, session, evt):
+    if not owned:
+        cache_token = _NOTIF_LINEAGE_CACHE.set({})
+        try:
+            belongs_elsewhere = not event_visible(evt) or _notification_event_belongs_elsewhere(sid, session, evt)
+            unowned = (not belongs_elsewhere and _notification_event_requires_owner(evt)
+                       and not _session_owns_notification_event(sid, session, evt))
+        finally:
+            _NOTIF_LINEAGE_CACHE.reset(cache_token)
+    else:
+        belongs_elsewhere, unowned = not event_visible(evt), False
+    if belongs_elsewhere:
         if deferred is not None:
             deferred.append(evt)
         else:  # otherwise a process started in session A surfaces in whichever poller wakes first
             queue.put(evt)
             time.sleep(0.1)
         return True
-    if not owned and _notification_event_requires_owner(evt) and not _session_owns_notification_event(sid, session, evt):
+    if unowned:
         _notif_unowned_event(sid, evt, deferred)
         return True
     if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
@@ -969,7 +1005,11 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
             ready = take_ready(queue, 0 if parked else 0.5)
             if not parked and not ready:
                 continue
-            handle(parked + ready, None)
+            if parked:
+                _notif_handle_ready(sid, session, parked, emitted, process_registry,
+                                    format_process_notification, None, owned=True)
+            if ready:
+                handle(ready, None)
         except Exception as exc:
             # This thread is the session's only path to notifications, /loop, /heartbeat and its
             # bot mailbox; one bad event must not end all four.

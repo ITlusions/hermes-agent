@@ -250,11 +250,11 @@ class _FlakyLineageStore:
         real = lineage.resolve_resume_session_id
         self.failing, self.failures = False, 0
 
-        def _resolve(holder, session_id):
+        def _resolve(holder, session_id, *, strict=False):
             if self.failing:
                 self.failures += 1
                 raise sqlite3.OperationalError("database is locked")
-            return real(holder, session_id)
+            return real(holder, session_id, strict=strict)
         monkeypatch.setattr(lineage, "resolve_resume_session_id", _resolve)
 
 
@@ -423,3 +423,58 @@ def test_intentional_no_store_delivers_and_registry_error_fails_closed(notif_pol
     evt_reg = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_regerr", "results": []}
     assert server._notif_live_profile_sibling(stale_parent) is True
     assert server._session_owns_notification_event("uiParent", stale_parent, evt_reg) is False
+
+
+def test_real_sqlite_exclusive_lock_and_symlinked_sibling_and_single_read(notif_poller_env, tmp_path, monkeypatch):
+    """Covers three real boundaries:
+    1. A real SQLite ``BEGIN EXCLUSIVE`` lock on a DELETE-mode store fails below ``resolve_resume_session_id``
+       (``strict=True`` propagates it instead of returning the raw parent key).
+    2. A symlinked profile home resolves to the same store in ``_notif_live_profile_sibling``.
+    3. ``_notif_handle_event`` resolves lineage once per routing attempt so a transient failure between the
+       belongs-elsewhere check and the ownership check cannot park or drop the rightful owner's event."""
+    import sqlite3
+    from persistence.sqlite.conversation import lineage as sqlite_lineage
+
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    alias = tmp_path / "profiles" / "work-alias"
+    alias.symlink_to(home)
+
+    stale_parent, tip = _live_tab(home, "parent"), _live_tab(alias, "child")
+    with server._sessions_lock:
+        server._sessions.update({"uiParent": stale_parent, "uiTip": tip})
+    assert server._notif_live_profile_sibling(stale_parent) is True
+
+    # 1. Real DELETE-mode SQLite exclusive lock (no mocking of resolve_resume_session_id):
+    db_path = home / "state.db"
+    locker = sqlite3.connect(str(db_path), timeout=0.05, isolation_level=None)
+    try:
+        locker.execute("PRAGMA journal_mode=DELETE")
+        locker.execute("BEGIN EXCLUSIVE")
+        evt = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_sqllock", "results": []}
+        assert _route(registry, "uiParent", stale_parent, dict(evt)) == []
+        assert server._session_owns_notification_event("uiParent", stale_parent, evt) is False
+        assert registry.completion_queue.qsize() == 1
+        assert status_rows == []
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    requeued = registry.completion_queue.get_nowait()
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, requeued)] == ["d_sqllock"]
+    assert status_rows == [("status.update", "uiTip")]
+
+    # 3. Single lineage read per routing attempt: fail on any 2nd call to resolve_resume_session_id:
+    real_resolve = sqlite_lineage.resolve_resume_session_id
+    calls = [0]
+
+    def _fail_second(holder, session_id, *, strict=False):
+        calls[0] += 1
+        if calls[0] >= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_resolve(holder, session_id, strict=strict)
+
+    monkeypatch.setattr(sqlite_lineage, "resolve_resume_session_id", _fail_second)
+    evt2 = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_once", "results": []}
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, evt2)] == ["d_once"]
+    assert calls[0] == 1

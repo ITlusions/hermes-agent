@@ -1458,29 +1458,20 @@ _RESUME_CHILD_SQL = ("SELECT id FROM sessions AS child WHERE child.parent_sessio
 _RESUME_CHILD_SQL_WITHOUT_CREATED = _RESUME_CHILD_SQL.replace(_RESUME_SUBAGENT_CHILD_CLAUSE, "")
 
 
-def resolve_resume_session_id(holder: ReadHolder, session_id: str) -> str:
-    """Redirect a resume target to the descendant holding the messages: follow the compression chain to
-    the live tip (lineage-aware, so delegate/branch children never hijack it), then walk
-    ``parent_session_id`` forward to the DEEPEST node with messages (a continuation may hold newer
-    turns), skipping branch/delegate/reset/tool children. Unchanged when nothing has messages; depth cap 32.
-
-    Context compression ends the current session and forks a new child session (linked via
-    ``parent_session_id``). The flush cursor is reset, so the child is where new messages actually land
-    — the parent ends up with ``message_count = 0`` rows unless messages had already been flushed to it
-    before compression. See #15000.
-    """
+def resolve_resume_session_id(holder: ReadHolder, session_id: str, *, strict: bool = False) -> str:
+    """Follow compression lineage to the live tip, then walk ``parent_session_id`` forward to the deepest
+    non-fork/delegate/reset/tool descendant holding messages (depth cap 32; see #15000). Best-effort by
+    default (returns the id reached on read error); ``strict=True`` propagates store failures."""
     from persistence.sqlite.conversation._store.compression import get_compression_tip
     if not session_id:
         return session_id
     try:
         session_id = get_compression_tip(holder, session_id) or session_id
     except Exception:  # health: allow BLE001 S110 -- a failed tip lookup resumes the id given
-        pass
+        if strict:
+            raise
     with holder._read_ctx() as conn:
-        current = session_id
-        seen = {current}
-        best = None  # deepest node with messages
-        child_sql = _RESUME_CHILD_SQL
+        current, seen, best, child_sql = session_id, {session_id}, None, _RESUME_CHILD_SQL
         for _ in range(32):
             try:
                 if conn.execute("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (current,)).fetchone() is not None:
@@ -1493,6 +1484,8 @@ def resolve_resume_session_id(holder: ReadHolder, session_id: str) -> str:
                     child_sql = _RESUME_CHILD_SQL_WITHOUT_CREATED  # an old store: the rest of the walk skips it
                     child_row = conn.execute(child_sql, (current,)).fetchone()
             except Exception:  # health: allow BLE001 -- a failed lookup resumes the id reached
+                if strict:
+                    raise
                 return session_id
             if child_row is None or not child_row["id"] or child_row["id"] in seen:
                 break

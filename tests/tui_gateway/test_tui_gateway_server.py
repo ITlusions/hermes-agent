@@ -96,7 +96,7 @@ class _ResumeStore(_HandleRepositories):
     def retire_undrained_queue_rows(self, _session_id):
         return 0
 
-    def resolve_resume_target(self, session_id):
+    def resolve_resume_target(self, session_id, *, strict=False):
         return session_id
 
     def tip(self, session_id):
@@ -3535,7 +3535,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch):
                 display=(ConversationMessage.from_openai_message(ancestor), ConversationMessage.from_openai_message(loaded)))
 
     class FakeLineage:
-        def resolve_resume_target(self, target):
+        def resolve_resume_target(self, target, *, strict=False):
             return target
 
         def ancestor_display_prefix(self, target):
@@ -6222,7 +6222,7 @@ def test_notification_event_follows_compression_continuation(monkeypatch):
     monkeypatch.setattr(server, "_sessions", {"old-sid": old_parent, "tip-sid": live_tip})
 
     class _DB:
-        def resolve_resume_target(self, session_id):
+        def resolve_resume_target(self, session_id, *, strict=False):
             return "new-tip" if session_id == "old-parent" else session_id
 
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
@@ -6252,7 +6252,7 @@ def test_finalized_origin_ui_session_falls_back_to_live_continuation(monkeypatch
     )
 
     class _DB:
-        def resolve_resume_target(self, session_id):
+        def resolve_resume_target(self, session_id, *, strict=False):
             return "new-tip" if session_id == "old-parent" else session_id
 
     monkeypatch.setattr(server, "_get_db", lambda: _DB())

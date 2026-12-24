@@ -158,10 +158,10 @@ class SQLiteLineageRepository:
         with refusals(holder, child.session_id):
             return _is_compression_child_row(holder, row)
 
-    def resolve_resume_target(self, session_id: SessionId) -> SessionId:
+    def resolve_resume_target(self, session_id: SessionId, *, strict: bool = False) -> SessionId:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            return SessionId(resolve_resume_session_id(holder, session_id))
+            return SessionId(resolve_resume_session_id(holder, session_id, strict=strict))
 
     def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()

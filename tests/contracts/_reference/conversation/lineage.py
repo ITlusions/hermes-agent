@@ -222,7 +222,7 @@ class InMemoryLineageRepository:
         edge = {"source": child.source, "model_config": child.model_config, "parent_session_id": child.parent_session_id}
         return _compression_child(_sessions_table(self._backend, self._backend.scope), edge)
 
-    def resolve_resume_target(self, session_id: SessionId) -> SessionId:
+    def resolve_resume_target(self, session_id: SessionId, *, strict: bool = False) -> SessionId:
         scope = self._backend.scope
         if not session_id:
             return session_id
