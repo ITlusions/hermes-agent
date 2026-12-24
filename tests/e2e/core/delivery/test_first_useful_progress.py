@@ -117,6 +117,25 @@ def test_a_follow_up_queued_behind_a_slow_turn_is_timed_from_its_own_receipt(tmp
     waited_ms = round((a_final - t_in["m-r2"]) * 1000)
     assert waited_ms > 1000, waited_ms  # B really waited behind A
     print("OBSERVED " + json.dumps({"a": ta.__dict__, "b": tb.__dict__, "b_waited_behind_a_ms": waited_ms}))
+    # Typing while A still works carries no turn id and is A's: B's acknowledgement is its own, after
+    # A's answer is shown, and A's answer post is never B's boilerplate.
+    assert tb.ack_kind == "typing" and tb.ack_ms is not None and tb.ack_ms >= waited_ms, (tb, waited_ms)
+    assert tb.boilerplate_before_evidence == 0, tb
     assert tb.final_ms is not None and tb.final_ms >= waited_ms, (tb, waited_ms)
     assert tb.generation_ms is not None and tb.generation_ms >= waited_ms, (tb, waited_ms)
     assert tb.evidence_ms is not None and tb.evidence_ms >= waited_ms, (tb, waited_ms)
+
+
+def test_a_turn_answered_twice_takes_its_latest_completion(tmp_path):
+    # A retried answer request logs the same replay token again: generation is the latest done_t.
+    replay = Replay("tok", "sleep 1", "ANSWER-TEXT for the retry check")
+    t0 = 1_000.0
+    (tmp_path / "platform.jsonl").write_text(json.dumps(
+        {"kind": "post", "platform": "fk", "chat_id": "c", "message_id": "m1", "t": t0 + 12.05,
+         "text": replay.answer}) + "\n")
+    gw = SimpleNamespace(spool=tmp_path, ops=lambda: [
+        {"op": "inbound", "platform": "fk", "chat_id": "c", "message_id": "in1", "t": t0}])
+    llm = SimpleNamespace(requests=[{"replay_token": "tok", "done_t": t0 + 2}, {"replay_token": "other", "done_t": t0 + 13},
+                                    {"replay_token": "tok", "done_t": t0 + 12}])
+    t = timeline(gw, llm, replay, fixture="pure", platform="fk", chat_id="c", message_id="in1")
+    assert (t.generation_ms, t.final_ms, t.delivery_stall_raw_ms) == (12000, 12050, 50), t

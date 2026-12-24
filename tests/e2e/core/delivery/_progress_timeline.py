@@ -15,6 +15,10 @@ the scripted fake model. Every turn reports durations from the inbound message, 
                        is not read as a slow model.
 * ``delivery_stall_raw_ms`` - the same difference, signed, so a clock or log offset stays visible.
 
+A follow-up queued behind an earlier turn on the same chat is timed from its own receipt, but the
+typing indicators and posts it is credited with start only once that earlier turn's answer is
+visible: typing carries no turn id, and until then it belongs to the turn still working.
+
 Evidence is classified positively from the replay script (``Replay.evidence``), so the rule cannot
 be gamed by a new kind of boilerplate: anything visible that lacks this turn's tool argument or
 answer text is acknowledgement, not progress.
@@ -109,8 +113,12 @@ def _ms(t: Optional[float], t0: float) -> Optional[int]:
 
 
 def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture: str, platform: str,
-             chat_id: str, message_id: str) -> ProgressTimeline:
-    """Build the content-free timeline of one finished turn from the platform's own journals."""
+             chat_id: str, message_id: str, others: tuple[Replay, ...] = ()) -> ProgressTimeline:
+    """Build the content-free timeline of one finished turn from the platform's own journals.
+
+    ``others`` are the replays sent earlier on this chat: whatever they show after this turn's receipt
+    is theirs, and this turn's acknowledgement can only follow the last of their answers.
+    """
     ops = [o for o in gw.ops() if o.get("platform") == platform and o.get("chat_id") == chat_id]
     inbound = next(o for o in ops if o["op"] == "inbound" and o.get("message_id") == message_id)
     t0 = inbound["t"]
@@ -118,10 +126,14 @@ def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture:
     mine = {r["message_id"] for r in journal
             if r["kind"] == "post" and r["platform"] == platform and r["chat_id"] == chat_id}
     visible = [r for r in journal if r["kind"] in ("post", "edit") and r["message_id"] in mine and r["t"] >= t0]
-    typing = next((o["t"] for o in ops if o["op"] == "typing" and o["t"] >= t0), None)
+    foreign = [r for r in visible if any(e in r["text"] for o in others for e in o.evidence)]
+    visible = [r for r in visible if r not in foreign]
+    # Until an earlier turn's answer is visible, typing on this chat is that turn's, not this one's.
+    own_from = max([t0] + [r["t"] for r in foreign if any(o.answer in r["text"] for o in others)])
+    typing = next((o["t"] for o in ops if o["op"] == "typing" and o["t"] >= own_from), None)
 
     evidence_t = next((r["t"] for r in visible if any(e in r["text"] for e in replay.evidence)), None)
-    boilerplate = [r["t"] for r in visible if evidence_t is None or r["t"] < evidence_t]
+    boilerplate = [r["t"] for r in visible if r["t"] >= own_from and (evidence_t is None or r["t"] < evidence_t)]
     first_boilerplate = boilerplate[0] if boilerplate else None
     ack_candidates = [(t, k) for t, k in ((typing, "typing"), (first_boilerplate, "boilerplate")) if t is not None]
     ack_t, ack_kind = min(ack_candidates) if ack_candidates else (None, None)
@@ -199,8 +211,11 @@ class ReplayBench:
         """The fixture's timeline rebuilt from the journals as they are now (after later work)."""
         assert self.gw is not None
         replay, platform, chat_id, message_id = self.turns[fixture]
+        order = list(self.turns)
+        others = tuple(r for f, (r, _, c, _) in self.turns.items()
+                       if c == chat_id and order.index(f) < order.index(fixture))  # sent earlier on this chat
         return timeline(self.gw, self.llm, replay, fixture=fixture, platform=platform, chat_id=chat_id,
-                        message_id=message_id)
+                        message_id=message_id, others=others)
 
     def reconnect(self, platform: str) -> None:
         gw = self.gw
