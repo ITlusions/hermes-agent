@@ -139,3 +139,51 @@ def test_a_turn_answered_twice_takes_its_latest_completion(tmp_path):
                                     {"replay_token": "tok", "done_t": t0 + 12}])
     t = timeline(gw, llm, replay, fixture="pure", platform="fk", chat_id="c", message_id="in1")
     assert (t.generation_ms, t.final_ms, t.delivery_stall_raw_ms) == (12000, 12050, 50), t
+
+
+def _journal_case(tmp_path, records, turns):
+    """A pure journal: ``turns`` = [(token, command, answer, inbound_t)], records = [(t, text)] posts."""
+    (tmp_path / "platform.jsonl").write_text("".join(json.dumps(
+        {"kind": "post", "platform": "fk", "chat_id": "c", "message_id": f"p{i}", "t": t, "text": text}) + "\n"
+        for i, (t, text) in enumerate(records)))
+    ops = [{"op": "inbound", "platform": "fk", "chat_id": "c", "message_id": f"in-{tok}", "t": t0}
+           for tok, _, _, t0 in turns]
+    gw = SimpleNamespace(spool=tmp_path, ops=lambda: ops)
+    llm = SimpleNamespace(requests=[])
+    replays = [Replay(tok, cmd, ans) for tok, cmd, ans, _ in turns]
+    return [timeline(gw, llm, r, fixture=r.token, platform="fk", chat_id="c", message_id=f"in-{r.token}",
+                     others=tuple(replays[:i])) for i, r in enumerate(replays)]
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    (("sleep 2", "ANSWER1 one is ready"), ("sleep 2", "ANSWER2 two is ready")),     # same command
+    (("sleep 2", "ANSWER1 one is ready"), ("sleep 20", "ANSWER10 ten is ready")),  # prefixes of each other
+])
+@pytest.mark.parametrize("queued", [False, True])
+def test_each_turn_owns_its_own_tool_line_whatever_text_it_shares(tmp_path, first, second, queued):
+    # Turn A shows its tool line at 0.3 s and its answer at 2.4 s; B is received at 1.0 s (queued behind
+    # A) or 3.0 s (after it), shows its own tool line 0.3 s after A's answer, then its answer.
+    b_in = 1.0 if queued else 3.0
+    b_tool = (2.7 if queued else 3.3)
+    records = [(0.3, f"terminal: {first[0]}"), (2.4, first[1]), (b_tool, f"terminal: {second[0]}"), (b_tool + 2.1, second[1])]
+    a, b = _journal_case(tmp_path, records, [("a", first[0], first[1], 0.0), ("b", second[0], second[1], b_in)])
+    assert (a.evidence_ms, a.final_ms) == (300, 2400), a
+    assert (b.evidence_ms, b.final_ms) == (round((b_tool - b_in) * 1000), round((b_tool + 2.1 - b_in) * 1000)), b
+    assert b.boilerplate_before_evidence == 0, b
+
+
+def test_consecutive_turns_with_the_same_command_time_their_own_tool_line(tmp_path):
+    # Real gateway, as run_fixtures runs it: cold and warm on one chat, both ``sleep 2``. The oracle is
+    # the first visible record naming the command after the turn's own first model request.
+    with ReplayBench(tmp_path) as bench:
+        bench.turn("cold", "fk_tg", "c-same")
+        warm = bench.turn("warm", "fk_tg", "c-same")
+        replay, _, _, mid = bench.turns["warm"]
+        start = min(r["t"] for r in bench.llm.requests
+                    if r["body"] and f"[in:{replay.token}]" in str((r["body"]["messages"] or [{}])[-1]))
+        t0 = next(o["t"] for o in bench.gw.ops() if o["op"] == "inbound" and o.get("message_id") == mid)
+        journal = read_jsonl(bench.gw.spool / "platform.jsonl")
+    tool_t = min(r["t"] for r in journal if r["kind"] in ("post", "edit") and r["t"] >= start
+                 and replay.command in r.get("text", ""))
+    assert warm.evidence_ms == round((tool_t - t0) * 1000), (warm, round((tool_t - t0) * 1000))
+    assert warm.evidence_ms < 2000 <= warm.final_ms, warm  # the tool line, not the answer after the 2 s tool

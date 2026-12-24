@@ -30,6 +30,7 @@ reconnect, boilerplate-heartbeat and stalled-final fixtures and prints one JSON 
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from dataclasses import asdict, dataclass
@@ -108,6 +109,11 @@ class ReplayDirector:
         return resp
 
 
+def _holds(text: str, token: str) -> bool:
+    """``token`` in ``text`` as a whole token: "sleep 2" is not in "sleep 20", "ANSWER1" not in "ANSWER10"."""
+    return re.search(re.escape(token) + r"(?![\w.])", text) is not None
+
+
 def _ms(t: Optional[float], t0: float) -> Optional[int]:
     return None if t is None else round((t - t0) * 1000)
 
@@ -116,8 +122,8 @@ def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture:
              chat_id: str, message_id: str, others: tuple[Replay, ...] = ()) -> ProgressTimeline:
     """Build the content-free timeline of one finished turn from the platform's own journals.
 
-    ``others`` are the replays sent earlier on this chat: whatever they show after this turn's receipt
-    is theirs, and this turn's acknowledgement can only follow the last of their answers.
+    ``others`` are the replays sent earlier on this chat: whatever they show after this turn's receipt,
+    up to the last of their answers, is theirs.
     """
     ops = [o for o in gw.ops() if o.get("platform") == platform and o.get("chat_id") == chat_id]
     inbound = next(o for o in ops if o["op"] == "inbound" and o.get("message_id") == message_id)
@@ -126,14 +132,16 @@ def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture:
     mine = {r["message_id"] for r in journal
             if r["kind"] == "post" and r["platform"] == platform and r["chat_id"] == chat_id}
     visible = [r for r in journal if r["kind"] in ("post", "edit") and r["message_id"] in mine and r["t"] >= t0]
-    foreign = [r for r in visible if any(e in r["text"] for o in others for e in o.evidence)]
-    visible = [r for r in visible if r not in foreign]
-    # Until an earlier turn's answer is visible, typing on this chat is that turn's, not this one's.
-    own_from = max([t0] + [r["t"] for r in foreign if any(o.answer in r["text"] for o in others)])
+    # Ownership by order, never by shared text (turns repeat commands): what an earlier turn shows
+    # after this receipt ends with that turn's answer; everything after the last such answer is this
+    # turn's. Until then, typing on this chat is the earlier turn's, not this one's.
+    prior = [i for i, r in enumerate(visible) if any(o.answer in r["text"] for o in others)]
+    own_from = visible[prior[-1]]["t"] if prior else t0
+    visible = [r for r in visible[prior[-1] + 1 if prior else 0:] if not any(o.answer in r["text"] for o in others)]
     typing = next((o["t"] for o in ops if o["op"] == "typing" and o["t"] >= own_from), None)
 
-    evidence_t = next((r["t"] for r in visible if any(e in r["text"] for e in replay.evidence)), None)
-    boilerplate = [r["t"] for r in visible if r["t"] >= own_from and (evidence_t is None or r["t"] < evidence_t)]
+    evidence_t = next((r["t"] for r in visible if any(_holds(r["text"], e) for e in replay.evidence)), None)
+    boilerplate = [r["t"] for r in visible if evidence_t is None or r["t"] < evidence_t]
     first_boilerplate = boilerplate[0] if boilerplate else None
     ack_candidates = [(t, k) for t, k in ((typing, "typing"), (first_boilerplate, "boilerplate")) if t is not None]
     ack_t, ack_kind = min(ack_candidates) if ack_candidates else (None, None)
