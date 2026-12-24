@@ -577,3 +577,15 @@ def test_skip_prefetch_applies_the_prefetch_gates():
     with patch.object(MemoryManager, "_fork_turn_hooks_suppressed", lambda self: True):
         mgr.skip_prefetch()
     assert mgr.recall_outcomes() == {}
+
+
+def test_a_turn_that_asks_no_provider_does_not_keep_the_last_turns_reasons():
+    mgr = _manager(_ScriptedProvider(CH36))
+    mgr.prefetch_all("what about router-7", session_id="s")
+    assert mgr.recall_outcomes() == {"scripted": RecallOutcome.RECALLED}
+    with patch.object(MemoryManager, "_fork_turn_hooks_suppressed", lambda self: True):
+        assert mgr.prefetch_all("what about router-7", session_id="s") == ""
+    assert mgr.recall_outcomes() == {}
+    mgr.prefetch_all("what about router-7", session_id="s")
+    assert mgr.prefetch_all("", session_id="s") == ""
+    assert mgr.recall_outcomes() == {}
