@@ -81,7 +81,7 @@ const threadHas = text => `(document.querySelector(${JSON.stringify(SELECTORS.th
 
 // The model's own completion time for this run's tool-heavy turn (epoch ms), matched by turn id;
 // the latest line when a retried stream logged the turn again.
-function streamDoneAt(providerLog, turnId) {
+export function streamDoneAt(providerLog, turnId) {
   if (!providerLog || !existsSync(providerLog)) {
     return null
   }
@@ -179,6 +179,21 @@ const STOP_RECORDERS = `(() => {
 })()`
 
 const RESET_PANE = `(() => { try { window.__PERF_DRIVE__.rightPaneReset() } catch {} return true })()`
+
+// No chat mid-turn: the quit guard's input. A run that returns while one is (chat A's turn settles a
+// few seconds after its last frame) leaves the next mode, or the harness's SIGTERM, facing a live
+// turn; Electron then holds the quit behind a "Keep Running" prompt nobody answers headless.
+const NO_WORK = `import('/src/store/session-states.ts').then(m => m.$workingSessionIds.get().length === 0)`
+
+async function settled(cdp, timeoutMs) {
+  try {
+    await waitFor(cdp, NO_WORK, timeoutMs, 'no chat mid-turn')
+
+    return true
+  } catch {
+    return false
+  }
+}
 
 const PINNED = `(() => {
   const v = document.querySelector(${JSON.stringify(SELECTORS.threadViewport)})
@@ -351,6 +366,10 @@ async function runMode(cdp, mode, opts) {
     const drained = await cdp.eval(TERMINAL_LINES)
     await cdp.eval(RESET_PANE)
     measured = measured && { ...measured, frames, keys, drained }
+
+    if (!measured) {
+      await settled(cdp, 90000) // a failed run still hands back an idle app (best effort)
+    }
   }
 
   await waitFor(cdp, threadHas(STREAM_END), 90000, 'chat A stream finished')
@@ -361,6 +380,10 @@ async function runMode(cdp, mode, opts) {
     await sleep(100)
     doneAt = streamDoneAt(opts.providerLog, token)
   }
+  if (!(await settled(cdp, 30000))) {
+    throw new Error(`${mode}: a chat was still mid-turn 30 s after chat A's stream ended`)
+  }
+
   // An action overlapped the stream when the model was still writing A's code block when it ended.
   const overlap = Object.fromEntries(
     Object.entries(measured.spans).map(([name, span]) => [name, doneAt === null ? null : span.ended < doneAt])

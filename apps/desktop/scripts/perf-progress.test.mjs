@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 
 import { waitForComposerReady } from './perf/lib/composer-ready.mjs'
 import { progressTimeline } from './perf/lib/progress.mjs'
-import { brokenState, missingLoad } from './perf/scenarios/busy-workspace.mjs'
+import { brokenState, missingLoad, streamDoneAt } from './perf/scenarios/busy-workspace.mjs'
 import { generationDoneAt } from './perf/scenarios/first-progress.mjs'
 
 const SUBMIT = 1_000_000
@@ -91,6 +91,16 @@ describe('first useful progress timeline', () => {
 
     expect(generationDoneAt(log, 'A')).toBe(1_042_000)
     expect(generationDoneAt(log, 'C')).toBe(1_043_000)
+  })
+
+  it("busy-workspace takes its stream's latest completion too, never another kind of line", () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+    const line = (turn, replay, doneT) => JSON.stringify({ replay, turn, done_t: doneT })
+    writeFileSync(log, [line('busy1', 'long-code', 1000), line('busy1', 'heavy-tool', 1001), line('other', 'long-code', 1002),
+      line('busy1', 'long-code', 1003), line('busy1', 'heavy-tool', 1004), ''].join('\n'))
+
+    expect(streamDoneAt(log, 'busy1')).toBe(1_003_000)
+    expect(streamDoneAt(log, 'absent')).toBeNull()
   })
 })
 
