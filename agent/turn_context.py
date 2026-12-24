@@ -24,7 +24,7 @@ from agent.memory_context import build_memory_context_block, drop_visible_recall
 from agent.memory_provider import is_trivial_prompt
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text, message_uid_or_none,
-    stamp_message_uid,
+    repair_message_sequence, stamp_message_uid,
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
@@ -1258,6 +1258,20 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     return ""
 
 
+def _replayed_prior_rows(agent: Any, history: list[Any], query: str) -> list[Any]:
+    """The prior rows as this turn's request will send them: replay canonicalization at the turn clock
+    (``build_api_messages``), then the alternation repair ``turn_iteration_prep`` runs once this turn's
+    row is appended. A merge there drops the absorbed row's ``api_content`` (and its recall block), so
+    an interrupted turn followed by this prompt no longer shows its recall. Works on copies."""
+    from agent.replay_cleanup import canonicalize_replay_history
+
+    rows = [dict(m) if isinstance(m, dict) else m
+            for m in canonicalize_replay_history(list(history), now=agent._current_turn_timestamp)]
+    rows.append({"role": "user", "content": query})
+    repair_message_sequence(None, rows)
+    return rows[:-1]
+
+
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
     history: list[Any],
@@ -1284,12 +1298,10 @@ def _memory_turn_start_and_prefetch(
         if is_trivial_prompt(_query):
             agent._memory_manager.skip_prefetch()
         else:
-            recalled = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
-            if recalled.strip():
-                from agent.replay_cleanup import canonicalize_replay_history
-                # Judge visibility on the bytes the request replays, with the clock build_api_messages uses.
-                sent = canonicalize_replay_history(history, now=agent._current_turn_timestamp)
-                ext_prefetch_cache = drop_visible_recall(recalled, sent)
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+            if ext_prefetch_cache.strip():
+                # A failed visibility check leaves the full recall in place, never an empty one.
+                ext_prefetch_cache = drop_visible_recall(ext_prefetch_cache, _replayed_prior_rows(agent, history, _query))
                 if not ext_prefetch_cache:
                     logger.info("Memory recall outcome: already_visible")
     # Deterministic recall indicator via _emit_status so the model can't silently

@@ -18,7 +18,9 @@ import pytest
 
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider, RecallOutcome
+from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
 from agent.turn_context import build_api_messages, compose_user_api_content
+from agent.turn_iteration_prep import _reanchor
 from tests.agent.test_turn_context import _FakeAgent, _build
 
 
@@ -139,13 +141,18 @@ def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], 
     agent = _FakeAgent()
     agent._memory_manager = _manager(_ScriptedProvider(recall))
     ctx = _build(agent, user_message=ask, conversation_history=[dict(m) for m in history])
+    # The iteration repairs role alternation (and re-anchors this turn) before building the request.
+    agent._last_flushed_db_idx = 0
+    current = ctx.current_turn_user_idx
+    if repair_message_sequence_with_cursor(agent, ctx.messages):
+        current = _reanchor(agent, ctx.messages, ask)
     send_agent = types.SimpleNamespace(
         api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
         _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
         _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
     )
     wire, _ = build_api_messages(
-        send_agent, ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
+        send_agent, ctx.messages, current_turn_user_idx=current,
         ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="", active_system_prompt="",
     )
     transcript = ctx.messages + [{"role": "assistant", "content": "ok"}]
@@ -198,6 +205,18 @@ def test_a_block_the_request_no_longer_replays_is_not_counted_as_visible():
     injected, _, wire = _send(h, ASK, CH36)
     assert injected == CH36
     assert sum("firmware 2.1" in m["content"] for m in wire) == 1
+
+
+@pytest.mark.parametrize("between", [[], [{"role": "user", "content": "[IMPORTANT: Background process proc_9 exited]",
+                                           "display_kind": "internal_notification"}]])
+def test_a_turn_with_no_reply_merges_into_the_next_prompt_so_its_recall_is_sent_again(between):
+    # An interrupted turn leaves its row without a reply (a notice may join it); the iteration's
+    # alternation repair merges it into this prompt and drops its sidecar, recall block included.
+    _, h, _ = _send([], ASK, CH36)
+    injected, _, wire = _send(h[:-1] + between, ASK, CH36)
+    assert injected == CH36
+    assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
+    assert _latest_sent(wire, "- verified fix") == "- verified fix: pin channel 36"
 
 
 def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
