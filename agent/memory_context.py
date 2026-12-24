@@ -230,7 +230,7 @@ def _keyed_recall_lines(text: str) -> set[tuple[str, str]]:
     return {(section, line.strip()) for line, section in zip(lines, _recall_sections(lines)) if line.strip()}
 
 
-def _sent_user_texts(message: Mapping[str, Any]) -> list[str]:
+def sent_user_texts(message: Mapping[str, Any]) -> list[str]:
     """The text a historical user row puts on the wire (``build_api_messages``): a non-empty
     ``api_content`` sidecar replaces the content, else the text content (multimodal text parts)."""
     sidecar = message.get("api_content")
@@ -256,7 +256,7 @@ def visible_recall_blocks(sent_history: Iterable[Any]) -> list[set[tuple[str, st
     for message in sent_history:
         if not isinstance(message, Mapping) or message.get("role") != "user":
             continue
-        for text in _sent_user_texts(message):
+        for text in sent_user_texts(message):
             blocks.extend(_keyed_recall_lines(body) for body in _RECALL_BLOCK_RE.findall(text))
     return blocks
 

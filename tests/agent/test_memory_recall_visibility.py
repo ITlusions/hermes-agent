@@ -10,12 +10,14 @@ provider, so an empty recall can be told apart from a timeout or a provider fail
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import types
 from unittest.mock import patch
 
 import pytest
 
+from agent.memory_context import drop_visible_recall
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider, RecallOutcome
 from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
@@ -70,10 +72,20 @@ def _prior_turn(recall: str) -> list[dict]:
     ]
 
 
+_BLOCK = re.compile(r"<memory-context>\n.*?\n\n(.*?)\n</memory-context>", re.DOTALL)
+
+
+def _recall_in(text: object) -> str:
+    """The recalled body a user message carries (``""`` when it carries no recall block)."""
+    return "\n".join(_BLOCK.findall(text)) if isinstance(text, str) else ""
+
+
 def _turn(history: list[dict] | None, recall: str) -> str:
+    """The recall the prologue stamps on this turn's row (what its first request sends)."""
     agent = _FakeAgent()
     agent._memory_manager = _manager(_ScriptedProvider(recall))
-    return _build(agent, user_message="router-7 is flaky again today", conversation_history=history).ext_prefetch_cache
+    ctx = _build(agent, user_message="router-7 is flaky again today", conversation_history=history)
+    return _recall_in(ctx.messages[ctx.current_turn_user_idx].get("api_content"))
 
 
 def test_unchanged_recall_still_in_context_is_not_injected_again_and_returns_once_it_leaves():
@@ -134,10 +146,24 @@ CH36 = "## Device notes\n- router-7 drops Wi-Fi after firmware 2.1\n- verified f
 CH149 = CH36.replace("pin channel 36", "pin channel 149")
 
 
+def _send_agent(agent) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
+        _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
+        _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
+    )
+
+
+def _request(send_agent, messages: list[dict], idx: int, recall: str) -> list[dict]:
+    wire, _ = build_api_messages(send_agent, messages, current_turn_user_idx=idx, ext_prefetch_cache=recall,
+                                 plugin_user_context="", active_system_prompt="")
+    return [m for m in wire if m.get("role") == "user"]
+
+
 def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], list[dict]]:
     """One real turn: the prologue stamps this turn's row, then the request is built from it.
 
-    Returns ``(injected, transcript after the turn, the user messages the provider received)``."""
+    Returns ``(recall the current row sent, transcript after the turn, the user messages the provider received)``."""
     agent = _FakeAgent()
     agent._memory_manager = _manager(_ScriptedProvider(recall))
     ctx = _build(agent, user_message=ask, conversation_history=[dict(m) for m in history])
@@ -146,17 +172,9 @@ def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], 
     current = ctx.current_turn_user_idx
     if repair_message_sequence_with_cursor(agent, ctx.messages):
         current = _reanchor(agent, ctx.messages, ask)
-    send_agent = types.SimpleNamespace(
-        api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
-        _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
-        _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
-    )
-    wire, _ = build_api_messages(
-        send_agent, ctx.messages, current_turn_user_idx=current,
-        ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="", active_system_prompt="",
-    )
+    wire = _request(_send_agent(agent), ctx.messages, current, ctx.ext_prefetch_cache)
     transcript = ctx.messages + [{"role": "assistant", "content": "ok"}]
-    return ctx.ext_prefetch_cache, transcript, [m for m in wire if m.get("role") == "user"]
+    return _recall_in(wire[-1]["content"]), transcript, wire
 
 
 def _latest_sent(user_msgs: list[dict], prefix: str) -> str | None:
@@ -230,3 +248,75 @@ def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
     assert agent._memory_manager.recall_outcomes() == {"scripted": RecallOutcome.SKIPPED}
     assert [r.getMessage() for r in caplog.records if "recall outcome" in r.getMessage()] == [
         "Memory recall outcome: scripted=skipped"]
+
+
+def _tool_loop(messages: list[dict], n: int = 14) -> None:
+    for i in range(n):
+        messages.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"call_{i}", "type": "function", "function": {"name": "terminal", "arguments": '{"cmd": "dmesg"}'}}]})
+        messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"log chunk {i} " + "x" * 400})
+
+
+def _compact_mid_turn(messages: list[dict]) -> list[dict]:
+    """A real ContextCompressor pass over this turn's rows (only the summary LLM call is stubbed)."""
+    from agent.context_compressor import ContextCompressor
+
+    with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+        compressor = ContextCompressor(model="test/model", threshold_percent=0.85, protect_first_n=1,
+                                       protect_last_n=4, quiet_mode=True)
+        _ = compressor.context_length
+    rows = [{"role": "system", "content": "system prompt"}] + messages
+    with patch.object(compressor, "_generate_summary", return_value="Earlier the user discussed router-7."):
+        out = compressor.compress(rows, force=True)
+    return [m for m in out if m.get("role") != "system"]
+
+
+def _splice_mid_turn(messages: list[dict], idx: int) -> list[dict]:
+    """A prepared summary replaces every row before this turn's (its rows and tail survive)."""
+    return [{"role": "user", "content": "[CONTEXT SUMMARY] Earlier the user discussed router-7."},
+            {"role": "assistant", "content": "Understood."}] + messages[idx:]
+
+
+@pytest.mark.parametrize("boundary", ["compaction", "splice"])
+@pytest.mark.parametrize(("earlier", "now", "first"), [
+    (CH36, CH36, ""),                                                  # fully suppressed at turn start
+    (CH36, CH149, "## Device notes\n- verified fix: pin channel 149"),  # partially suppressed
+])
+def test_a_mid_turn_projection_change_sends_the_recall_it_dropped_for_the_rest_of_the_turn(boundary, earlier, now, first):
+    ask2 = "router-7 still drops; please check the logs on the box"
+    _, h, _ = _send([{"role": "user", "content": "hello, I manage a small office network"},
+                     {"role": "assistant", "content": "Happy to help with the network."}], ASK, earlier)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(now))
+    ctx = _build(agent, user_message=ask2, conversation_history=[dict(m) for m in h])
+    send = _send_agent(agent)
+    first_wire = _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    assert _recall_in(first_wire[-1]["content"]) == first                 # turn start: only what is not visible
+    assert _latest_sent(first_wire, "- verified fix") == _latest_sent([{"content": now}], "- verified fix")
+    messages = list(ctx.messages)
+    _tool_loop(messages)
+    post_tool = _request(send, messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    assert [m["content"] for m in post_tool] == [m["content"] for m in first_wire]   # same bytes, no resend
+    messages = (_compact_mid_turn(messages) if boundary == "compaction"
+                else _splice_mid_turn(messages, ctx.current_turn_user_idx))
+    idx = _reanchor(agent, messages, ask2)
+    assert not any("<memory-context>" in str(m.get("api_content") or m.get("content")) for m in messages[:idx])
+    for _attempt in range(2):  # the next request, then a retry / post-tool request of the same turn
+        wire = _request(send, messages, idx, ctx.ext_prefetch_cache)
+        assert _recall_in(wire[-1]["content"]) == now                       # every recalled line again
+        assert _latest_sent(wire, "- router-7") == "- router-7 drops Wi-Fi after firmware 2.1"
+        assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
+    # The row records exactly what the request sent, so the next turn replays it (no stale stamp).
+    assert messages[idx]["api_content"] == wire[-1]["content"]
+
+
+def test_a_mid_turn_change_is_judged_once_per_projection():
+    _, h, _ = _send([], ASK, CH36)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(CH36))
+    ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
+    send = _send_agent(agent)
+    with patch("agent.turn_context.drop_visible_recall", wraps=drop_visible_recall) as judged:
+        for _ in range(3):
+            _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    assert judged.call_count == 1
