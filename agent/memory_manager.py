@@ -387,6 +387,11 @@ class MemoryManager:
         self._log_recall_outcomes()
         return "\n\n".join(p for p in parts if p and p.strip())
 
+    def skip_prefetch(self) -> None:
+        """Record (and log) that this turn asked no provider because its prompt carries no signal."""
+        self._recall_outcomes = dict.fromkeys((p.name for p in self._providers), RecallOutcome.SKIPPED)
+        self._log_recall_outcomes()
+
     def recall_outcomes(self) -> dict[str, RecallOutcome]:
         """Per provider, why the last :meth:`prefetch_all` injected what it did (empty when it asked no one)."""
         return dict(self._recall_outcomes)

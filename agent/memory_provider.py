@@ -17,8 +17,6 @@ from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from hermes_scope import carry as ctx_bound
 
-from hermes_scope import carry as ctx_bound
-
 logger = logging.getLogger(__name__)
 
 
@@ -69,6 +67,7 @@ class RecallOutcome(str, Enum):
     SKIPPED_STUCK = "skipped_stuck"  # an earlier call is still stuck, so this turn did not ask
     FAILED = "failed"                # the provider raised
     REFUSED = "refused"              # the caller is not the profile the provider is bound to
+    SKIPPED = "skipped"              # the prompt had no semantic signal ("thanks"), so no provider was asked
 
 
 # Prompts with no semantic signal; single source of truth for the core prefetch gate and

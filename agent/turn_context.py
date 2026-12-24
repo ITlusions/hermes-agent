@@ -1264,7 +1264,7 @@ def _memory_turn_start_and_prefetch(
 ) -> str:
     """Notify memory providers of the new turn, then prefetch external memory once
     before the tool loop (skipped on trivial prompts with no semantic signal).
-    Recalled lines an earlier row of ``history`` still shows the model are left out.
+    Recalled lines the request replay of ``history`` still shows the model as current are left out.
     Returns the prefetch text (``""`` when nothing was injected)."""
     if not agent._memory_manager:
         return ""
@@ -1281,11 +1281,17 @@ def _memory_turn_start_and_prefetch(
         )
     ext_prefetch_cache = ""
     with suppress(Exception):
-        if not is_trivial_prompt(_query):
+        if is_trivial_prompt(_query):
+            agent._memory_manager.skip_prefetch()
+        else:
             recalled = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
-            ext_prefetch_cache = drop_visible_recall(recalled, history)
-            if recalled.strip() and not ext_prefetch_cache:
-                logger.info("Memory recall outcome: already_visible")
+            if recalled.strip():
+                from agent.replay_cleanup import canonicalize_replay_history
+                # Judge visibility on the bytes the request replays, with the clock build_api_messages uses.
+                sent = canonicalize_replay_history(history, now=agent._current_turn_timestamp)
+                ext_prefetch_cache = drop_visible_recall(recalled, sent)
+                if not ext_prefetch_cache:
+                    logger.info("Memory recall outcome: already_visible")
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:

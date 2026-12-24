@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import logging
 import threading
+import types
 from unittest.mock import patch
 
 import pytest
 
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider, RecallOutcome
-from agent.turn_context import compose_user_api_content
+from agent.turn_context import build_api_messages, compose_user_api_content
 from tests.agent.test_turn_context import _FakeAgent, _build
 
 
@@ -124,3 +125,89 @@ def test_a_refused_caller_records_refused_and_reaches_no_provider():
     with patch.object(MemoryManager, "_owner_allows", lambda self, hook: False):
         assert mgr.prefetch_all("router-7", session_id="s") == ""
     assert mgr.recall_outcomes() == {"scripted": RecallOutcome.REFUSED}
+
+
+ASK = "router-7 is flaky again today"
+CH36 = "## Device notes\n- router-7 drops Wi-Fi after firmware 2.1\n- verified fix: pin channel 36"
+CH149 = CH36.replace("pin channel 36", "pin channel 149")
+
+
+def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], list[dict]]:
+    """One real turn: the prologue stamps this turn's row, then the request is built from it.
+
+    Returns ``(injected, transcript after the turn, the user messages the provider received)``."""
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(recall))
+    ctx = _build(agent, user_message=ask, conversation_history=[dict(m) for m in history])
+    send_agent = types.SimpleNamespace(
+        api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
+        _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
+        _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
+    )
+    wire, _ = build_api_messages(
+        send_agent, ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
+        ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="", active_system_prompt="",
+    )
+    transcript = ctx.messages + [{"role": "assistant", "content": "ok"}]
+    return ctx.ext_prefetch_cache, transcript, [m for m in wire if m.get("role") == "user"]
+
+
+def _latest_sent(user_msgs: list[dict], prefix: str) -> str | None:
+    """The newest recalled line starting with ``prefix`` in the request — what the model reads as current."""
+    found = None
+    for msg in user_msgs:
+        for line in str(msg.get("content", "")).split("\n"):
+            if line.startswith(prefix):
+                found = line
+    return found
+
+
+def test_a_value_changed_back_is_injected_again_so_the_request_ends_on_it():
+    # Recall 36, then 149, then 36 again while both earlier rows are still sent.
+    injected, h, wire = _send([], ASK, CH36)
+    assert injected == CH36
+    injected, h, wire = _send(h, ASK, CH36)
+    assert injected == ""                                     # unchanged and visible: nothing new
+    assert sum("firmware 2.1" in m["content"] for m in wire) == 1
+    injected, h, wire = _send(h, ASK, CH149)
+    assert "pin channel 149" in injected and "firmware 2.1" not in injected
+    assert _latest_sent(wire, "- verified fix") == "- verified fix: pin channel 149"
+    injected, h, wire = _send(h, ASK, CH36)
+    assert "- verified fix: pin channel 36" in injected
+    assert _latest_sent(wire, "- verified fix") == "- verified fix: pin channel 36"
+    assert _latest_sent(wire, "- router-7") == "- router-7 drops Wi-Fi after firmware 2.1"
+
+
+@pytest.mark.parametrize(("earlier", "now"), [
+    ("Router A:\n- channel 149", "Router B:\n- channel 149"),
+    ("## Router A\n- channel 149", "## Router B\n- channel 149"),
+])
+def test_the_same_bullet_under_another_heading_is_a_new_fact(earlier, now):
+    _, h, _ = _send([], ASK, earlier)
+    injected, _, wire = _send(h, ASK, now)
+    assert injected == now
+    assert any(now in m["content"] for m in wire)
+
+
+def test_a_block_the_request_no_longer_replays_is_not_counted_as_visible():
+    # Replay redacts an expired dangerous confirmation, dropping that row's recall from the wire.
+    ask = "confirm reboot router-7 now"
+    injected, h, _ = _send([], ask, CH36)
+    assert injected == CH36
+    h[0]["timestamp"] -= 3600
+    injected, _, wire = _send(h, ASK, CH36)
+    assert injected == CH36
+    assert sum("firmware 2.1" in m["content"] for m in wire) == 1
+
+
+def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
+    provider = _ScriptedProvider(RECALL_V1, raises=True)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(provider)
+    agent._memory_manager._recall_outcomes = {"scripted": RecallOutcome.RECALLED}
+    with caplog.at_level(logging.INFO, logger="agent.memory_manager"):
+        ctx = _build(agent, user_message="thanks", conversation_history=_prior_turn(RECALL_V1))
+    assert ctx.ext_prefetch_cache == ""
+    assert agent._memory_manager.recall_outcomes() == {"scripted": RecallOutcome.SKIPPED}
+    assert [r.getMessage() for r in caplog.records if "recall outcome" in r.getMessage()] == [
+        "Memory recall outcome: scripted=skipped"]
