@@ -13,13 +13,11 @@ Contracts:
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 
 from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, run_fixtures
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="process-group gateway harness")
+pytestmark = pytest.mark.platforms("posix")  # POSIX process-group gateway harness
 
 
 @pytest.fixture(scope="module")
@@ -36,6 +34,8 @@ def test_tool_progress_is_evidence_and_typing_is_only_acknowledgement(report, fi
     # after the typing indicator and before the model has written the answer.
     assert t.ack_ms < t.evidence_ms < t.generation_ms <= (t.final_ms or 0), t
     assert t.delivery_stall_ms is not None and t.delivery_stall_ms < 1500, t
+    # done_t marks the answer's last text chunk, written before the gateway could show it.
+    assert t.delivery_stall_raw_ms is not None and t.delivery_stall_raw_ms >= 0, t
 
 
 def test_heartbeat_boilerplate_never_counts_as_evidence_and_a_stalled_send_is_not_generation(report):

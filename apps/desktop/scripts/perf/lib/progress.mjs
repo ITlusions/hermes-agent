@@ -8,8 +8,11 @@
 //   settled_ms      first paint showing the complete answer with the chat no longer working.
 //   generation_ms   when the model finished the answer (the provider's log, matched by this
 //                   turn's own id), if known.
-//   paint_lag_ms    final_ms - generation_ms: a finished answer waiting to reach the screen,
-//                   reported apart from generation so a stalled delivery never reads as a slow model.
+//   paint_lag_ms    final_ms - generation_ms, floored at 0: a finished answer waiting to reach the
+//                   screen, reported apart from generation so a stalled delivery never reads as a
+//                   slow model.
+//   paint_lag_raw_ms the same difference, signed. Negative means the answer painted before the
+//                   logged completion: a clock or log offset the floor would otherwise hide.
 //   blank_episodes  times the new turn vanished again after it was acknowledged, before the answer.
 //   blank_ms        how long it stayed vanished in total (each episode ends at the next sample
 //                   showing the turn again).
@@ -42,6 +45,7 @@ export function progressTimeline(frames, { submitAt, generationDoneAt = null }) 
 
   const finalMs = final ? since(final.at) : null
   const generationMs = generationDoneAt === null ? null : since(generationDoneAt)
+  const lagMs = finalMs === null || generationMs === null ? null : finalMs - generationMs
 
   return {
     ack_ms: ack ? since(ack.at) : null,
@@ -49,7 +53,8 @@ export function progressTimeline(frames, { submitAt, generationDoneAt = null }) 
     final_ms: finalMs,
     settled_ms: settled ? since(settled.at) : null,
     generation_ms: generationMs,
-    paint_lag_ms: finalMs === null || generationMs === null ? null : Math.max(0, finalMs - generationMs),
+    paint_lag_ms: lagMs === null ? null : Math.max(0, lagMs),
+    paint_lag_raw_ms: lagMs,
     blank_episodes: blankEpisodes,
     blank_ms: Math.round(blankMs)
   }

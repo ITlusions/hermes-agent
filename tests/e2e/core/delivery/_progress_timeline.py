@@ -10,9 +10,10 @@ the scripted fake model. Every turn reports durations from the inbound message, 
                        never count, however early they arrive.
 * ``generation_ms``  - when the model finished the final answer (the fake provider's ``done_t``).
 * ``final_ms``       - when the complete final answer became visible on the platform.
-* ``delivery_stall_ms`` - ``final_ms - generation_ms``: time the finished answer spent waiting on the
-                       platform send, reported apart from generation so a stalled send is not read as
-                       a slow model.
+* ``delivery_stall_ms`` - ``final_ms - generation_ms`` floored at 0: time the finished answer spent
+                       waiting on the platform send, reported apart from generation so a stalled send
+                       is not read as a slow model.
+* ``delivery_stall_raw_ms`` - the same difference, signed, so a clock or log offset stays visible.
 
 Evidence is classified positively from the replay script (``Replay.evidence``), so the rule cannot
 be gamed by a new kind of boilerplate: anything visible that lacks this turn's tool argument or
@@ -75,6 +76,7 @@ class ProgressTimeline:
     generation_ms: Optional[int]
     final_ms: Optional[int]
     delivery_stall_ms: Optional[int]
+    delivery_stall_raw_ms: Optional[int]
     boilerplate_before_evidence: int
 
 
@@ -127,9 +129,10 @@ def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture:
     done = [r["done_t"] for r in llm.requests if r.get("replay_token") == replay.token and "done_t" in r]
     generation_t = max(done) if done else None
     final_t = next((r["t"] for r in visible if replay.answer in r["text"]), None)
-    stall = None if (final_t is None or generation_t is None) else max(0, _ms(final_t, generation_t) or 0)
+    raw = None if (final_t is None or generation_t is None) else _ms(final_t, generation_t)
     return ProgressTimeline(fixture, platform, _ms(ack_t, t0), ack_kind, _ms(evidence_t, t0),
-                            _ms(generation_t, t0), _ms(final_t, t0), stall, len(boilerplate))
+                            _ms(generation_t, t0), _ms(final_t, t0), None if raw is None else max(0, raw), raw,
+                            len(boilerplate))
 
 
 class ReplayBench:

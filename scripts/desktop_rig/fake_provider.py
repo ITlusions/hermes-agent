@@ -22,12 +22,13 @@ request, which carries the tool results, gets "done" as usual.
 
 Tool-first replay: a user message containing ``[replay:tool-first]`` first gets a ``terminal``
 call running ``sleep 2``, then (once the tool result comes back) a streamed answer starting with
-``REPLAY-ANSWER``. That answer's log line carries ``done_t``, when the stream finished, so a timing
-scenario can tell generation apart from what the window painted. A message containing
-``[replay:long-code]`` gets a long fenced code block streamed over ~30 s (a busy workspace load);
-``[replay:tool-heavy]`` first runs four quick ``terminal`` calls, then streams that code block.
-A ``[turn:<id>]`` tag in the user message is logged as ``turn`` on every replay line, so a scenario
-matches its own turn's completion even when several runs share one log.
+``REPLAY-ANSWER``. That answer's log line carries ``done_t``, when the last chunk carrying answer
+text was written (not the later stop chunk), so a timing scenario can tell generation apart from
+what the window painted. A message containing ``[replay:long-code]`` gets a long fenced code block
+streamed over ~30 s (a busy workspace load); ``[replay:tool-heavy]`` first runs four quick
+``terminal`` calls, then streams that code block. A ``[turn:<id>]`` tag in the user message is
+logged as ``turn`` on every replay line, so a scenario matches its own turn's completion even when
+several runs share one log.
 """
 
 import json
@@ -161,18 +162,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _stream_slowly(self, chunks: list[dict], delay: float) -> None:
+    def _stream_slowly(self, chunks: list[dict], delay: float) -> float:
+        """Stream ``chunks`` one per ``delay``; return when the last one carrying output was written.
+
+        That is when the complete answer (or tool call) reached the client. The trailing stop chunk
+        and ``[DONE]`` carry nothing the user can see, so they never move the completion time.
+        """
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
+        finished = time.time()
         for chunk in chunks:
             time.sleep(delay)
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.flush()
+            delta = chunk["choices"][0]["delta"]
+            if delta.get("content") or delta.get("tool_calls"):
+                finished = time.time()
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
         self.close_connection = True
+        return finished
 
     def do_GET(self) -> None:
         self._send("application/json", json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode())
@@ -186,8 +197,8 @@ class Handler(BaseHTTPRequestHandler):
                  "tool_calls": len(calls)}
         step = None if calls else _replay_step(req, msgs)
         if step:
-            self._stream_slowly(_replay_chunks(step), 0.05)
-            entry.update(replay=step, done_t=time.time(), turn=_turn(msgs))
+            done_t = self._stream_slowly(_replay_chunks(step), 0.05)
+            entry.update(replay=step, done_t=done_t, turn=_turn(msgs))
         with open(LOG, "a", encoding="utf-8") as log:
             log.write(json.dumps(entry) + "\n")
         if step:

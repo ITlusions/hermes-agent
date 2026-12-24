@@ -45,6 +45,15 @@ describe('first useful progress timeline', () => {
     expect(t).toMatchObject({ evidence_ms: 4900, generation_ms: 2500, final_ms: 4900, paint_lag_ms: 2400 })
   })
 
+  it('keeps the signed paint lag beside the floored one, so a log offset is never read as zero', () => {
+    const t = progressTimeline(
+      [frame(100, true), frame(3000, true, { evidence: true, final: true, working: false })],
+      { submitAt: SUBMIT, generationDoneAt: SUBMIT + 3050 }
+    )
+
+    expect(t).toMatchObject({ final_ms: 3000, generation_ms: 3050, paint_lag_ms: 0, paint_lag_raw_ms: -50 })
+  })
+
   it('measures how long the acknowledged turn stayed blank, not just how often it vanished', () => {
     const t = progressTimeline(
       [

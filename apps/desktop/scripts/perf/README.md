@@ -108,8 +108,11 @@ turn and reports, per fixture, durations only:
 - `evidence` — first paint of text only this turn's work produces (the tool row naming the
   replayed command, or the answer); placeholders never count;
 - `final` — the complete answer painted; `paint_lag` — how long after the model finished
-  (`--provider-log`), so a held delivery is never read as a slow model;
-- `blank_frames` — frames in which the new turn vanished again after it was acknowledged.
+  (`--provider-log`, stamped when the answer's last text chunk was written), so a held delivery
+  is never read as a slow model; `paint_lag_raw` is the same difference unfloored, so a negative
+  value exposes a clock or log offset instead of reading as zero;
+- `blank_episodes` / `blank_ms` — how often, and for how long in total, the new turn vanished again
+  after it was acknowledged.
 
 Fixtures: `cold` (a new chat's first turn), `warm`, `reconnect` (right after the Reconnect action's
 re-dial) and opt-in `stalled` (the re-dialled socket holds the answer's frames `--hold-ms`).

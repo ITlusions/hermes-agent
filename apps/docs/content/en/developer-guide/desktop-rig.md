@@ -128,5 +128,7 @@ Linux only (`/proc` for process records, headless Ozone). Real-provider turns ar
 homes always point at the fake model. It answers "done", except that a message containing
 `[replay:tool-first]` gets a `terminal` call running `sleep 2` and then a streamed
 `REPLAY-ANSWER …` (the `first-progress` perf scenario times that turn), and one containing
-`[replay:long-code]` gets a long code block streamed over ~20 s (the `busy-workspace` load). Packaged-build legs (DMG, MSIX, AppImage) are out of scope;
+`[replay:long-code]` gets a long code block streamed over ~30 s (the `busy-workspace` load;
+`[replay:tool-heavy]` runs four quick `terminal` calls first). The replayed answer's log line
+records `done_t` when its last text chunk was written and the `[turn:<id>]` it answered. Packaged-build legs (DMG, MSIX, AppImage) are out of scope;
 use the release smoke jobs for those.

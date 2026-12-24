@@ -264,7 +264,7 @@ export default {
     const metrics = {}
 
     for (const [fixture, timelines] of Object.entries(byFixture)) {
-      for (const key of ['ack_ms', 'evidence_ms', 'final_ms', 'settled_ms', 'paint_lag_ms']) {
+      for (const key of ['ack_ms', 'evidence_ms', 'final_ms', 'settled_ms', 'paint_lag_ms', 'paint_lag_raw_ms']) {
         const value = p50(timelines, key)
 
         if (value !== null) {
