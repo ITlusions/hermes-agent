@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Optional
 from session_rules.turns import sanitize_context
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
@@ -150,20 +151,48 @@ class StreamingContextScrubber:
 _RECALL_BULLET_RE = re.compile(r"[-*+]\s+\S")
 
 
-def _recall_sections(lines: list[str]) -> list[str]:
-    """The section each line belongs to: the latest column-0 non-bullet line (heading, rule, prose)
-    at or above it, ``""`` before the first one. A bullet's meaning depends on that heading, so the
-    same bullet under another heading is a different fact."""
-    section, sections = "", []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not line[0].isspace() and not _RECALL_BULLET_RE.match(stripped):
-            section = stripped
-        sections.append(section)
-    return sections
+def _recall_units(lines: list[str]) -> list[tuple[tuple[tuple[str, ...], str] | None, bool, list[int]]]:
+    """Split a recall body into facts: ``(key, is_bullet, line indexes)`` per unit, ``key=None`` for a
+    blank line.
+
+    A unit is a line plus every indented line beneath it — a bullet's continuation (detail, provenance,
+    nested child), across blank lines too when the next non-blank line is still indented (a loose list).
+    A bullet and its details are ONE fact: ``- prefers draft PRs`` logged 12 Jan and the same headline
+    logged 13 Jan differ. The key is ``(path, text)``: ``path`` is every column-0 non-bullet line above
+    the unit in this body (headings of any style, labels, prose), so the same bullet under another parent
+    (``# Router A`` / ``## Settings`` vs ``# Router B`` / ``## Settings``) is another fact; ``text`` is the
+    unit's non-blank lines, stripped (indentation and loose-list spacing do not change the fact)."""
+    units: list[tuple[tuple[tuple[str, ...], str] | None, bool, list[int]]] = []
+    path: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            units.append((None, False, [i]))
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines):
+            if lines[j].strip() and lines[j][0].isspace():
+                j += 1
+                continue
+            k = j
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            if k == j or k == len(lines) or not lines[k][0].isspace():
+                break
+            j = k  # a loose continuation: the blank lines and the indented line below them
+        top = not line[0].isspace()
+        is_bullet = top and bool(_RECALL_BULLET_RE.match(line.strip()))
+        text = "\n".join(lines[x].strip() for x in range(i, j) if lines[x].strip())
+        units.append(((tuple(path), text), is_bullet, list(range(i, j))))
+        if top and not is_bullet:
+            path.append(line.strip())
+        i = j
+    return units
 
 
-def _drop_repeated_recall_lines(text: str, already_visible: frozenset[tuple[str, str]] = frozenset()) -> str:
+def _drop_repeated_recall_lines(text: str, already_visible: frozenset = frozenset()) -> str:
     """Drop a recalled bullet that an EARLIER line of this same block already states.
 
     Providers merge several stores (and this merges several providers), so one prefetch routinely
@@ -177,40 +206,31 @@ def _drop_repeated_recall_lines(text: str, already_visible: frozenset[tuple[str,
     section already states it.
 
     Only a SELF-CONTAINED bullet is considered — a marker, whitespace, content, and no continuation
-    line indented beneath it. A bullet that carries continuation lines is never dropped and never
-    suppresses a later one, because two entries can share a headline and differ underneath it
-    (``- prefers draft PRs`` / ``  (logged 12 Jan, builtin)`` vs the same headline logged elsewhere):
-    dropping one would re-parent its provenance under the other and invent a record neither provider
-    reported. Headings — including ``**bold**`` ones — prose, blank lines, separators and numbered
-    items are left exactly as written.
+    line indented beneath it (looking past blank lines). A bullet that carries continuation lines is
+    never dropped and never suppresses a later one, because two entries can share a headline and differ
+    underneath it (``- prefers draft PRs`` / ``  (logged 12 Jan, builtin)`` vs the same headline logged
+    elsewhere): dropping one would re-parent its provenance under the other and invent a record neither
+    provider reported. Headings — including ``**bold**`` ones — prose, blank lines, separators and
+    numbered items are left exactly as written.
 
-    ``already_visible`` extends the same rule across turns: ``(section, bullet)`` pairs an earlier
-    turn's block still shows the model, and that no later block contradicts, are dropped too (see
-    ``drop_visible_recall``).
+    ``already_visible`` extends the rule across turns: whole facts (``_recall_units`` keys, a bullet
+    with its details under its full heading path) an earlier turn's block still shows the model, and
+    that no later block contradicts, are dropped too (see ``drop_visible_recall``).
     """
     lines = text.split("\n")
-    sections = _recall_sections(lines)
     seen: set[str] = set()
     kept: list[str] = []
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        # An indented line is a continuation of the bullet above it (nested child, provenance,
-        # wrapped prose). It never participates in dedupe and is never dropped.
-        if stripped and line[0].isspace():
-            kept.append(line)
+    for key, is_bullet, rows in _recall_units(lines):
+        first = lines[rows[0]].strip()
+        if key is not None and not is_bullet and not lines[rows[0]][0].isspace():
+            seen.clear()  # any column-0 non-bullet line (heading, rule, paragraph) opens a fresh scope
+        if is_bullet and key in already_visible:
             continue
-        is_bullet = bool(_RECALL_BULLET_RE.match(stripped))
-        # Any column-0 non-bullet line (heading, rule, paragraph) opens a fresh dedupe scope.
-        if stripped and not is_bullet:
-            seen.clear()
-        if is_bullet:
-            following = lines[index + 1] if index + 1 < len(lines) else ""
-            carries_continuation = bool(following.strip()) and following[0].isspace()
-            if not carries_continuation:
-                if stripped in seen or (sections[index], stripped) in already_visible:
-                    continue
-                seen.add(stripped)
-        kept.append(line)
+        if is_bullet and len(rows) == 1:
+            if first in seen:
+                continue
+            seen.add(first)
+        kept.extend(lines[x] for x in rows)
     return "\n".join(kept)
 
 
@@ -224,10 +244,9 @@ _RECALL_BLOCK_RE = re.compile(
     r"<memory-context>\n" + re.escape(_RECALL_NOTE) + r"\n\n(.*?)\n</memory-context>", re.DOTALL)
 
 
-def _keyed_recall_lines(text: str) -> set[tuple[str, str]]:
-    """``(section, stripped line)`` for every non-blank line of a recall body."""
-    lines = text.split("\n")
-    return {(section, line.strip()) for line, section in zip(lines, _recall_sections(lines)) if line.strip()}
+def _keyed_recall_lines(text: str) -> set[tuple[tuple[str, ...], str]]:
+    """The facts of a recall body (``_recall_units`` keys; blank lines carry none)."""
+    return {key for key, _bullet, _rows in _recall_units(text.split("\n")) if key is not None}
 
 
 def sent_user_texts(message: Mapping[str, Any]) -> list[str]:
@@ -245,43 +264,103 @@ def sent_user_texts(message: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def visible_recall_blocks(sent_history: Iterable[Any]) -> list[set[tuple[str, str]]]:
-    """Keyed lines of every recall block the next request replays, oldest first.
+def _injected_recall_bodies(message: Mapping[str, Any]) -> list[str]:
+    """Bodies of the recall blocks Hermes injected into a user row: those its sidecar or its appended
+    context part carries beyond what the user's own text says. A block the user pasted into the message
+    is their text, not the agent's memory, so it never counts as recall the model already has."""
+    content = message.get("content")
+    if isinstance(content, list):
+        texts = [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
+        return [body for text in texts[1:] if text.startswith("<memory-context>") for body in _RECALL_BLOCK_RE.findall(text)]
+    sidecar = message.get("api_content")
+    if not isinstance(sidecar, str) or not sidecar:
+        return []
+    bodies = _RECALL_BLOCK_RE.findall(sidecar)
+    for pasted in _RECALL_BLOCK_RE.findall(content) if isinstance(content, str) else ():
+        if pasted in bodies:
+            bodies.remove(pasted)
+    return bodies
+
+
+def visible_recall_blocks(sent_history: Iterable[Any]) -> list[set[tuple[tuple[str, ...], str]]]:
+    """Facts of every recall block the next request replays, oldest first.
 
     ``sent_history`` must be the request projection of the prior rows (``canonicalize_replay_history``),
     not the raw transcript: a row replay redacts no longer shows its block. Compression drops or
     summarizes old rows, so a block leaves this list exactly when the model stops seeing it; nothing
     is tracked outside the transcript."""
-    blocks: list[set[tuple[str, str]]] = []
-    for message in sent_history:
-        if not isinstance(message, Mapping) or message.get("role") != "user":
-            continue
-        for text in sent_user_texts(message):
-            blocks.extend(_keyed_recall_lines(body) for body in _RECALL_BLOCK_RE.findall(text))
-    return blocks
+    return [_keyed_recall_lines(body) for message in sent_history
+            if isinstance(message, Mapping) and message.get("role") == "user"
+            for body in _injected_recall_bodies(message)]
 
 
 def drop_visible_recall(raw_context: str, sent_history: Iterable[Any]) -> str:
-    """Drop recalled bullets the model still sees as current; ``""`` when nothing new is left.
+    """Drop recalled facts the model still sees as current; ``""`` when nothing new is left.
 
     Unchanged recall that is still in context is paid for again on every request and says nothing
-    new, so a line is left out when an earlier block shows it under the same section AND no later
-    block shows a line this recall no longer asserts (a possible correction the old copy would be
-    read against: recall 36, then 149, then 36 again must inject 36). A changed (corrected) line is
-    new text and always passes; a line whose row compression dropped comes back on its next recall."""
+    new, so a fact (a bullet with its details, under its heading path) is left out when an earlier block
+    shows it AND no later block shows a fact this recall no longer asserts (a possible correction the old
+    copy would be read against: recall 36, then 149, then 36 again must inject 36). A changed fact —
+    a corrected detail included — is new text and always passes; one whose row compression dropped comes
+    back on its next recall. The recall is compared as a block writes it (sanitized, in-block repeats
+    dropped), so pre-wrapped provider text matches its own earlier copy."""
     if not raw_context or not raw_context.strip():
         return raw_context
     blocks = visible_recall_blocks(sent_history)
     if not blocks:
         return raw_context
-    asserted = _keyed_recall_lines(raw_context)
+    clean = _drop_repeated_recall_lines(sanitize_context(raw_context))
+    asserted = _keyed_recall_lines(clean)
     newest_unasserted = max((i for i, block in enumerate(blocks) if block - asserted), default=-1)
-    last_shown: dict[tuple[str, str], int] = {}
+    last_shown: dict[tuple[tuple[str, ...], str], int] = {}
     for index, block in enumerate(blocks):
         last_shown.update(dict.fromkeys(block, index))
     current = frozenset(key for key, index in last_shown.items() if index >= newest_unasserted)
-    remaining = _drop_repeated_recall_lines(raw_context, current)
-    return "" if _keyed_recall_lines(remaining) <= current else remaining
+    remaining = _drop_repeated_recall_lines(clean, current)
+    if _keyed_recall_lines(remaining) <= current:
+        return ""
+    return raw_context if remaining == clean else remaining
+
+
+@dataclass(eq=False)
+class TurnRecall:
+    """One turn's recall-visibility state, owned by its ``TurnContext`` and handed to every request.
+
+    ``judge=False`` sends the full recall on every request: a context engine that selects the request's
+    rows (``select_context``) can drop the copy a judgement relied on after it is made. ``left_out`` is
+    set when the turn start sent less than the full recall (base would have stamped all of it), so a
+    request whose store refuses the restamp still sends it. ``request_recall`` judges once per distinct
+    projection (the prior blocks' text is the memo key)."""
+
+    judge: bool = True
+    left_out: bool = False
+    _memo: dict[tuple[str, tuple[str, ...]], str] = field(default_factory=dict, repr=False)
+
+    def request_recall(self, prior_rows: list[Any], recall: str) -> str:
+        """The part of ``recall`` a request must still send, judged on ``prior_rows`` exactly as that
+        request sends them: facts a prior block still shows as the latest word are left out. A same-turn
+        change of that projection (mid-turn compaction, a prepared splice, the alternation repair folding
+        a prior carrier into this row) removes blocks, so a lost fact comes back on the next request."""
+        if not self.judge or not recall or not recall.strip():
+            return recall
+        return self.missing_from(prior_rows, recall)
+
+    def missing_from(self, rows: list[Any], recall: str) -> str:
+        """``drop_visible_recall(recall, rows)``, memoized; judged even when ``judge`` is off (a stamp
+        already carrying the recall must not get it appended again)."""
+        if not recall or not recall.strip():
+            return recall
+        shown = tuple(body for row in rows if isinstance(row, Mapping) and row.get("role") == "user"
+                      for body in _injected_recall_bodies(row))
+        if (recall, shown) not in self._memo:
+            if len(self._memo) > 8:
+                self._memo.clear()
+            try:
+                self._memo[(recall, shown)] = drop_visible_recall(recall, rows)
+            except Exception:  # a failed check sends the full recall, never an empty one
+                logger.debug("recall visibility check failed; sending the full recall", exc_info=True)
+                self._memo[(recall, shown)] = recall
+        return self._memo[(recall, shown)]
 
 
 def build_memory_context_block(raw_context: str) -> str:
@@ -298,3 +377,36 @@ def build_memory_context_block(raw_context: str) -> str:
         f"{clean}\n"
         "</memory-context>"
     )
+
+
+def compose_multimodal_context_part(
+    ext_prefetch_cache: str, plugin_user_context: str,
+) -> Optional[str]:
+    """The ephemeral context of one turn (memory prefetch + ``pre_llm_call``) as one text
+    block; ``None`` when nothing is injected. The string sidecar appends it to ``content``;
+    a multimodal (list) turn carries it as a durable text part (#71998)."""
+    fenced = build_memory_context_block(ext_prefetch_cache) if ext_prefetch_cache else ""
+    injections = [part for part in (fenced, plugin_user_context) if part]
+    return "\n\n".join(injections) if injections else None
+
+
+def compose_user_api_content(
+    content: Any, ext_prefetch_cache: str, plugin_user_context: str
+) -> Optional[str]:
+    """Compose the API-bound content of the current turn's string user message.
+
+    Single source for the ``api_content`` sidecar and the wire bytes so they never drift
+    (what turn N sends is what turn N+1 replays). ``None`` when nothing is injected or the
+    content is not a string (list content takes the text-part path)."""
+    if not isinstance(content, str):
+        return None
+    injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+    return None if injection is None else content + "\n\n" + injection
+
+
+def with_ephemeral_context(content: Any, ext_prefetch_cache: str, plugin_user_context: str) -> Any:
+    """``content`` with the turn's ephemeral context appended (a text part for multimodal content)."""
+    if isinstance(content, list) and (part := compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)):
+        return [*content, {"type": "text", "text": part}]
+    composed = compose_user_api_content(content, ext_prefetch_cache, plugin_user_context)
+    return content if composed is None else composed

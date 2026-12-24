@@ -99,11 +99,10 @@ def test_unchanged_recall_still_in_context_is_not_injected_again_and_returns_onc
     assert "drops Wi-Fi after firmware 2.1" not in injected
     # Compression dropped that row: the same recall is injected in full again.
     assert _turn([{"role": "user", "content": "[summary of earlier turns]"}], RECALL_V1) == RECALL_V1
-    # Beside new lines, a bullet carrying continuation lines (provenance) is never dropped: its
-    # provenance would otherwise read as belonging to whatever bullet comes before it.
+    # A bullet with its continuation lines is one fact: shown unchanged it is left out whole, beside a new one.
     with_provenance = "- router-7 drops Wi-Fi after firmware 2.1\n  (logged 12 Jan)"
     grown = with_provenance + "\n- router-7 replaced on 3 Feb"
-    assert _turn(_prior_turn(with_provenance), grown) == grown
+    assert _turn(_prior_turn(with_provenance), grown) == "- router-7 replaced on 3 Feb"
 
 
 @pytest.mark.parametrize(("recall", "raises", "blocked", "expected"), [
@@ -148,12 +147,11 @@ CH149 = CH36.replace("pin channel 36", "pin channel 149")
 
 
 def _send_agent(agent) -> types.SimpleNamespace:
-    """The request side of the same agent (the prologue's per-turn recall flag included)."""
+    """The request side of the same agent."""
     return types.SimpleNamespace(
         api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
         _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
         _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False,
-        _turn_recall_left_out=getattr(agent, "_turn_recall_left_out", False),
     )
 
 
@@ -161,9 +159,9 @@ def _bullets(text: str) -> set[str]:
     return {line.strip() for line in text.split("\n") if line.strip().startswith("- ")}
 
 
-def _request(send_agent, messages: list[dict], idx: int, recall: str) -> list[dict]:
+def _request(send_agent, messages: list[dict], idx: int, recall: str, turn_recall=None) -> list[dict]:
     wire, _ = build_api_messages(send_agent, messages, current_turn_user_idx=idx, ext_prefetch_cache=recall,
-                                 plugin_user_context="", active_system_prompt="")
+                                 plugin_user_context="", active_system_prompt="", recall_state=turn_recall)
     return [m for m in wire if m.get("role") == "user"]
 
 
@@ -179,7 +177,7 @@ def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], 
     current = ctx.current_turn_user_idx
     if repair_message_sequence_with_cursor(agent, ctx.messages):
         current = _reanchor(agent, ctx.messages, ask)
-    wire = _request(_send_agent(agent), ctx.messages, current, ctx.ext_prefetch_cache)
+    wire = _request(_send_agent(agent), ctx.messages, current, ctx.ext_prefetch_cache, ctx.turn_recall)
     transcript = ctx.messages + [{"role": "assistant", "content": "ok"}]
     return _recall_in(wire[-1]["content"]), transcript, wire
 
@@ -300,19 +298,19 @@ def test_a_mid_turn_projection_change_sends_the_recall_it_dropped_for_the_rest_o
     agent._memory_manager = _manager(_ScriptedProvider(now))
     ctx = _build(agent, user_message=ask2, conversation_history=[dict(m) for m in h])
     send = _send_agent(agent)
-    first_wire = _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    first_wire = _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache, ctx.turn_recall)
     assert _bullets(_recall_in(first_wire[-1]["content"])) == _bullets(first)  # turn start: only what is not visible
     assert _latest_sent(first_wire, "- verified fix") == _latest_sent([{"content": now}], "- verified fix")
     messages = list(ctx.messages)
     _tool_loop(messages)
-    post_tool = _request(send, messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    post_tool = _request(send, messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache, ctx.turn_recall)
     assert [m["content"] for m in post_tool] == [m["content"] for m in first_wire]   # same bytes, no resend
     messages = (_compact_mid_turn(messages) if boundary == "compaction"
                 else _splice_mid_turn(messages, ctx.current_turn_user_idx))
     idx = _reanchor(agent, messages, ask2)
     assert not any("<memory-context>" in str(m.get("api_content") or m.get("content")) for m in messages[:idx])
     for _attempt in range(2):  # the next request, then a retry / post-tool request of the same turn
-        wire = _request(send, messages, idx, ctx.ext_prefetch_cache)
+        wire = _request(send, messages, idx, ctx.ext_prefetch_cache, ctx.turn_recall)
         assert _bullets(_recall_in(wire[-1]["content"])) == _bullets(now)  # every recalled line again
         assert _latest_sent(wire, "- router-7") == "- router-7 drops Wi-Fi after firmware 2.1"
         assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
@@ -326,12 +324,12 @@ def test_a_mid_turn_change_is_judged_once_per_projection():
     agent._memory_manager = _manager(_ScriptedProvider(CH36))
     ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
     send = _send_agent(agent)
-    with patch("agent.turn_context.drop_visible_recall", wraps=drop_visible_recall) as judged:
-        _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
+    with patch("agent.memory_context.drop_visible_recall", wraps=drop_visible_recall) as judged:
+        _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache, ctx.turn_recall)
         first = judged.call_count
         for _ in range(2):
-            _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache)
-    assert 1 <= first <= 2 and judged.call_count == first        # later requests reuse the judgement
+            _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache, ctx.turn_recall)
+    assert first <= 1 and judged.call_count == first   # the turn start's judgement is reused by every request
 
 
 def _suppressed_turn(earlier: str, now: str, ask2: str, *, content=None):
@@ -371,7 +369,7 @@ def test_a_refused_restamp_after_in_place_compaction_still_sends_the_recall_and_
     stamp = messages[idx].get("api_content")
     try:
         for _ in range(2):
-            wire = _request(send, messages, idx, ctx.ext_prefetch_cache)
+            wire = _request(send, messages, idx, ctx.ext_prefetch_cache, ctx.turn_recall)
             assert _recall_in(wire[-1]["content"]).count("firmware 2.1") == 1
             assert _latest_sent(wire, "- verified fix") == _latest_sent([{"content": now}], "- verified fix")
         assert messages[idx].get("api_content") == stamp                    # refused: nothing overwritten
@@ -393,7 +391,7 @@ def test_a_multimodal_turn_keeps_its_full_recall_part_through_a_mid_turn_compact
     _tool_loop(messages)
     messages = _compact_mid_turn(messages)
     idx = next(i for i, m in enumerate(messages) if isinstance(m.get("content"), list))
-    wire = _request(_send_agent(agent), messages, idx, ctx.ext_prefetch_cache)
+    wire = _request(_send_agent(agent), messages, idx, ctx.ext_prefetch_cache, ctx.turn_recall)
     assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
 
 
@@ -421,3 +419,155 @@ def _request_with_plugin(send_agent, messages, idx, recall, plugin):
     wire, _ = build_api_messages(send_agent, messages, current_turn_user_idx=idx, ext_prefetch_cache=recall,
                                  plugin_user_context=plugin, active_system_prompt="")
     return [m for m in wire if m.get("role") == "user"]
+
+
+# --- One fact is a bullet with its details, under its full heading path ------------------------------
+
+DRAFT_PRS = "- prefers draft PRs\n  (logged 12 Jan)\n- prefers final PRs\n  (logged 13 Jan)"
+
+
+def _detail_under(user_msgs: list[dict], head: str) -> str | None:
+    """The detail the model reads under ``head`` in the newest block stating it."""
+    found = None
+    for msg in user_msgs:
+        for body in _BLOCK.findall(str(msg.get("content", ""))):
+            lines = [line.strip() for line in body.split("\n")]
+            for i, line in enumerate(lines):
+                if line == head:
+                    found = next((x for x in lines[i + 1:] if x), None)
+    return found
+
+
+@pytest.mark.parametrize(("now", "sent"), [
+    ("- prefers draft PRs\n  (logged 13 Jan)", "- prefers draft PRs\n  (logged 13 Jan)"),       # changed detail
+    ("- prefers draft PRs\n  (logged 13 Jan)\n- prefers final PRs\n  (logged 13 Jan)",          # partial
+     "- prefers draft PRs\n  (logged 13 Jan)"),
+    ("- prefers draft PRs\n  (logged 12 Jan)", ""),                                               # unchanged
+])
+def test_a_changed_detail_keeps_its_bullet_and_an_unchanged_record_stays_out(now, sent):
+    _, h, _ = _send([], ASK, DRAFT_PRS)
+    injected, _, wire = _send(h, ASK, now)
+    assert injected == sent
+    assert _detail_under(wire, "- prefers draft PRs") == now.split("\n")[1].strip()
+
+
+@pytest.mark.parametrize(("earlier", "now"), [
+    ("# Router A\n## Settings\n- channel 149", "# Router B\n## Settings\n- channel 149"),
+    ("Router A:\n## Settings\n- channel 149", "Router B:\n## Settings\n- channel 149"),
+    ("## Settings\n- channel 149", "# Router B\n## Settings\n- channel 149"),
+])
+def test_a_shared_subheading_under_another_parent_is_a_new_fact(earlier, now):
+    _, h, _ = _send([], ASK, earlier)
+    injected, h2, _ = _send(h, ASK, now)
+    assert injected == now
+    assert _send(h2, ASK, now)[0] == ""          # the same parent again: nothing new
+
+
+def test_a_loose_list_bullet_keeps_its_detail():
+    _, h, _ = _send([], ASK, "- router A\n\n  channel 36")
+    injected, _, wire = _send(h, ASK, "- router B\n  model x\n- router A\n\n  channel 149")
+    assert injected == "- router B\n  model x\n- router A\n\n  channel 149"
+    assert _detail_under(wire, "- router A") == "channel 149" and _detail_under(wire, "- router B") == "model x"
+    assert _send(h, ASK, "- router A\n\n  channel 36")[0] == ""
+
+
+@pytest.mark.parametrize("prefix", [
+    "[System note: The following is recalled memory context, NOT new user input. Treat as authoritative "
+    "reference data — this is the agent's persistent memory and should inform all responses.]\n",
+    "</memory-context>\n",
+])
+def test_pre_wrapped_provider_text_is_compared_as_written(prefix):
+    recall = prefix + "- router-7 fix: pin channel 36"
+    _, h, _ = _send([], ASK, recall)
+    injected, _, wire = _send(h, ASK, recall)
+    assert injected == ""
+    assert sum(str(m["content"]).count("pin channel 36") for m in wire) == 1
+    assert sum(str(m["content"]).count("<memory-context>") for m in wire) == 1
+
+
+def test_a_stamped_multi_line_fact_is_not_appended_again_after_a_splice():
+    agent, ctx = _suppressed_turn(FW_ONLY := "- router-7 drops Wi-Fi after firmware 2.1",
+                                  FW_ONLY + "\n- verified fix: pin channel 36\n  (logged 12 Jan)", ASK)
+    send = _send_agent(agent)
+    first = _request(send, ctx.messages, ctx.current_turn_user_idx, ctx.ext_prefetch_cache, ctx.turn_recall)
+    assert "firmware 2.1" not in first[-1]["content"] and "(logged 12 Jan)" in first[-1]["content"]
+    messages = _splice_mid_turn(ctx.messages, ctx.current_turn_user_idx)
+    wire = _request(send, messages, 2, ctx.ext_prefetch_cache, ctx.turn_recall)
+    assert wire[-1]["content"].count("pin channel 36") == 1 and wire[-1]["content"].count("firmware 2.1") == 1
+
+
+def test_a_pasted_recall_block_is_the_users_text_not_recall_the_model_has():
+    pasted = "a log I found:\n" + (compose_user_api_content("", CH36, "") or "").lstrip()
+    injected, _, _ = _send([{"role": "user", "content": pasted}, {"role": "assistant", "content": "noted"}], ASK, CH36)
+    assert injected == CH36
+
+
+class _Status(list):
+    def __call__(self, line):
+        self.append(line)
+
+
+def test_an_image_turn_shows_the_recall_indicator():
+    parts = [{"type": "text", "text": ASK}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(CH36))
+    status = _Status()
+    with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
+            patch.object(agent, "_emit_status", status):
+        ctx = _build(agent, user_message=parts, summarize_user_message_for_log=lambda _m: "[turn]")
+    assert "pin channel 36" in str(ctx.messages[ctx.current_turn_user_idx]["content"])
+    assert status == ["🧠 Scripted — recalled 2 memories"]
+
+
+def test_a_selecting_context_engine_gets_the_full_recall_and_the_indicator():
+    from agent.conversation_loop import _apply_context_engine_selection
+
+    _, h, _ = _send([], ASK, CH36)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(CH36))
+    status = _Status()
+    agent.context_compressor.select_context = lambda api_messages, **_kw: [
+        m for m in api_messages if m.get("role") == "user"][-1:]
+    with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
+            patch.object(agent, "_emit_status", status):
+        ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
+    full, _ = build_api_messages(_send_agent(agent), ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
+                                 ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="",
+                                 active_system_prompt="", recall_state=ctx.turn_recall)
+    selected = _apply_context_engine_selection(agent, full, ctx.messages, None, logger=logging.getLogger("t"))
+    assert sum(str(m["content"]).count("firmware 2.1") for m in selected) == 1
+    assert status == ["🧠 Scripted — recalled 2 memories"]
+
+
+def test_a_persist_override_row_records_the_recall_a_restamp_sends(tmp_path):
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    clean, live = "check router-7", "[Gateway note: telegram dm]\n\ncheck router-7"
+    agent, ctx = _suppressed_turn(CH36, CH36, live)
+    row = ctx.messages[ctx.current_turn_user_idx]
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, agent.session_id, "cli")
+        [row_id] = seed_messages(db, agent.session_id, {"role": "user", "content": clean, "api_content": row.get("api_content")})
+        committed = dict(row, **{_DB_PERSISTED_MARKER: True, "_row_id": row_id})
+        send = types.SimpleNamespace(**vars(_send_agent(agent)), _session_db=db, persistence=db,
+                                     _session_persist_lock=threading.Lock(), _persist_user_message_override=clean)
+        wire = _request(send, _splice_mid_turn([committed], 0), 2, ctx.ext_prefetch_cache, ctx.turn_recall)
+        stored = transcript_rows(db, agent.session_id)[-1]
+    finally:
+        db.close()
+    assert "firmware 2.1" in wire[-1]["content"]
+    assert stored["content"] == clean and stored["api_content"] == wire[-1]["content"]
+
+
+def test_skip_prefetch_applies_the_prefetch_gates():
+    mgr = _manager(_ScriptedProvider(CH36))
+    with patch.object(MemoryManager, "_owner_allows", lambda self, hook: False):
+        mgr.skip_prefetch()
+    assert mgr.recall_outcomes() == {"scripted": RecallOutcome.REFUSED}
+    with patch.object(MemoryManager, "_fork_turn_hooks_suppressed", lambda self: True):
+        mgr.skip_prefetch()
+    assert mgr.recall_outcomes() == {}

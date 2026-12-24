@@ -14,13 +14,16 @@ import threading
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
-from agent.memory_context import build_memory_context_block, drop_visible_recall, sanitize_context, sent_user_texts
+from agent.memory_context import (  # composition helpers stay importable from here
+    TurnRecall, compose_multimodal_context_part, compose_user_api_content, sanitize_context,
+    with_ephemeral_context as _with_ephemeral_context,
+)
 from agent.memory_provider import is_trivial_prompt
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text, message_uid_or_none,
@@ -119,39 +122,6 @@ def _agent_stale_thinking_on_wire(agent: Any) -> bool:
         )
     except Exception:
         return True
-
-
-def compose_multimodal_context_part(
-    ext_prefetch_cache: str, plugin_user_context: str,
-) -> Optional[str]:
-    """The ephemeral context of one turn (memory prefetch + ``pre_llm_call``) as one text
-    block; ``None`` when nothing is injected. The string sidecar appends it to ``content``;
-    a multimodal (list) turn carries it as a durable text part (#71998)."""
-    fenced = build_memory_context_block(ext_prefetch_cache) if ext_prefetch_cache else ""
-    injections = [part for part in (fenced, plugin_user_context) if part]
-    return "\n\n".join(injections) if injections else None
-
-
-def compose_user_api_content(
-    content: Any, ext_prefetch_cache: str, plugin_user_context: str
-) -> Optional[str]:
-    """Compose the API-bound content of the current turn's string user message.
-
-    Single source for the ``api_content`` sidecar and the wire bytes so they never drift
-    (what turn N sends is what turn N+1 replays). ``None`` when nothing is injected or the
-    content is not a string (list content takes the text-part path)."""
-    if not isinstance(content, str):
-        return None
-    injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
-    return None if injection is None else content + "\n\n" + injection
-
-
-def _with_ephemeral_context(content: Any, ext_prefetch_cache: str, plugin_user_context: str) -> Any:
-    """``content`` with the turn's ephemeral context appended (a text part for multimodal content)."""
-    if isinstance(content, list) and (part := compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)):
-        return [*content, {"type": "text", "text": part}]
-    composed = compose_user_api_content(content, ext_prefetch_cache, plugin_user_context)
-    return content if composed is None else composed
 
 
 def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
@@ -679,6 +649,7 @@ class TurnContext:
     plugin_user_context: str = ""  # ``pre_llm_call`` context (appended to user message)
     plugin_block_message: str = ""  # ``pre_llm_call`` veto: the turn ends with this, no inference
     ext_prefetch_cache: str = ""  # external-memory prefetch, reused across iterations
+    turn_recall: TurnRecall = field(default_factory=TurnRecall)  # what each request still sends of it
     preflight_compression_blocked: bool = False  # immediate retry proved ineffective
     spoken_reply_note: str = ""  # this turn's spoken-reply note (also merged into plugin_user_context)
 
@@ -1258,31 +1229,6 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     return ""
 
 
-def request_recall(agent: Any, prior_rows: list[Any], recall: str) -> str:
-    """The part of this turn's ``recall`` the request must still send, judged on ``prior_rows`` exactly
-    as that request sends them (``build_api_messages``' canonical prefix): recalled lines a prior block
-    still shows as the latest word are left out (``drop_visible_recall``). A same-turn change of that
-    projection (mid-turn compaction, a prepared splice, the alternation repair folding a prior carrier
-    into this row) removes blocks, so the answer can only grow and a lost line comes back on the next
-    request. Judged once per distinct projection: the prior blocks' text is the memo key."""
-    if not recall or not recall.strip():
-        return recall
-    shown = tuple(text for row in prior_rows if isinstance(row, dict) and row.get("role") == "user"
-                  for text in sent_user_texts(row) if "<memory-context>" in text)
-    memo = getattr(agent, "_recall_judgements", None)
-    if not isinstance(memo, dict) or len(memo) > 8:
-        memo = agent._recall_judgements = {}
-    if (recall, shown) in memo:
-        return memo[(recall, shown)]
-    try:
-        judged = drop_visible_recall(recall, prior_rows)
-    except Exception:  # a failed check sends the full recall, never an empty one
-        logger.debug("recall visibility check failed; sending the full recall", exc_info=True)
-        judged = recall
-    memo[(recall, shown)] = judged
-    return judged
-
-
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
 ) -> str:
@@ -1313,19 +1259,22 @@ def _memory_turn_start_and_prefetch(
     return ext_prefetch_cache
 
 
-def _announce_recall(agent: Any, recall: str, history: list[Any], *, judge: bool = True) -> str:
+def _announce_recall(agent: Any, turn_recall: TurnRecall, recall: str, history: list[Any], *, judge: bool = True) -> str:
     """Judge ``recall`` on the prefix the first request replays, log ``already_visible`` when nothing is
     left, and show the deterministic recall indicator (``_emit_status``, so the model can't silently
     drop injected memory) when something is sent. Returns the part the first request sends.
 
     ``judge=False`` (a multimodal row) sends the full recall: that context becomes a durable content
     part, which no later request of the turn can extend if a compaction drops an earlier copy."""
-    agent._turn_recall_left_out = False
-    if not recall or not judge:
+    if not recall:
         return recall
+    from agent.conversation_loop import _engine_overrides_hook
     from agent.replay_cleanup import canonicalize_replay_history
-    first = request_recall(agent, canonicalize_replay_history(history, now=agent._current_turn_timestamp), recall)
-    agent._turn_recall_left_out = first != recall
+
+    turn_recall.judge = not _engine_overrides_hook(agent.context_compressor, "select_context")
+    first = turn_recall.request_recall(
+        canonicalize_replay_history(history, now=agent._current_turn_timestamp), recall) if judge else recall
+    turn_recall.left_out = first != recall
     if not first:
         logger.info("Memory recall outcome: already_visible")
     elif agent._memory_manager:
@@ -1770,8 +1719,9 @@ def build_turn_context(
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)
     # What the first request sends of it: judged on the prefix build_api_messages will replay.
+    turn_recall = TurnRecall()
     first_recall = _announce_recall(
-        agent, ext_prefetch_cache, messages[:current_turn_user_idx],
+        agent, turn_recall, ext_prefetch_cache, messages[:current_turn_user_idx],
         judge=not (0 <= current_turn_user_idx < len(messages)
                    and isinstance(messages[current_turn_user_idx].get("content"), list)))
 
@@ -1793,7 +1743,7 @@ def build_turn_context(
         effective_task_id=effective_task_id, turn_id=turn_id,
         current_turn_user_idx=current_turn_user_idx, should_review_memory=memory_review_due(agent),
         plugin_user_context=plugin_user_context, plugin_block_message=plugin_block_message,
-        ext_prefetch_cache=ext_prefetch_cache, preflight_compression_blocked=compaction.blocked,
+        ext_prefetch_cache=ext_prefetch_cache, turn_recall=turn_recall, preflight_compression_blocked=compaction.blocked,
         spoken_reply_note=spoken_reply_note,
     )
 
@@ -1830,8 +1780,12 @@ def _backfill_committed_api_content(agent: Any, msg: dict[str, Any], composed: s
         setter = getattr(target, "set_message_api_content", None)
         if not callable(setter):
             return False
+        from agent.session_persistence import durable_user_row_content
+
+        # The row holds the durable text (a persist override's clean content), not the live prefix.
+        durable_content, _ = durable_user_row_content(agent, msg, msg.get("content"), composed)
         try:
-            updated = bool(setter(agent.session_id, row_id, msg.get("content"), composed))
+            updated = bool(setter(agent.session_id, row_id, durable_content, composed))
         except Exception:
             logger.warning(
                 "mid-turn api_content backfill failed for session=%s row_id=%s",
@@ -1851,7 +1805,7 @@ def _restamp_turn_row(agent: Any, msg: dict[str, Any], composed: str) -> bool:
 
     if msg.get(_DB_PERSISTED_MARKER):
         return _backfill_committed_api_content(agent, msg, composed)
-    if getattr(agent, "api_mode", None) != "codex_app_server":
+    if agent.api_mode != "codex_app_server":
         msg["api_content"] = composed
     return True
 
@@ -1873,6 +1827,7 @@ def _request_context_row(agent: Any, messages: list, has_context: Any) -> Any:
 def build_api_messages(
     agent: Any, messages: list[dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, active_system_prompt: Any,
+    recall_state: Optional[TurnRecall] = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Build the wire copy of ``messages`` for one API call plus the effective system
     message. Returns ``(api_messages, effective_system)``.
@@ -1883,7 +1838,7 @@ def build_api_messages(
     prologue). Ephemeral context (prefetch, ``pre_llm_call`` hooks,
     ``ephemeral_system_prompt``) is added at API time only — ``messages`` stays untouched
     beyond the sidecar stamp, and the system prompt is built ONCE per session and
-    replayed verbatim."""
+    replayed verbatim. ``recall_state`` is the turn's visibility state (a fresh one when the caller has none)."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
     from agent.replay_cleanup import canonicalize_replay_history
@@ -1912,7 +1867,8 @@ def build_api_messages(
     # This turn's recall minus what the rows this request replays before it still show as current.
     _prior = (canonical_messages[:len(canonical_messages) - (len(messages) - split)] if has_current
               else [m for m in canonical_messages if m is not overlay])
-    turn_recall = request_recall(agent, _prior, ext_prefetch_cache) if ext_prefetch_cache else ext_prefetch_cache
+    recall_state = recall_state if recall_state is not None else TurnRecall()
+    turn_recall = recall_state.request_recall(_prior, ext_prefetch_cache) if ext_prefetch_cache else ext_prefetch_cache
 
     api_messages = []
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
@@ -1942,10 +1898,12 @@ def build_api_messages(
                 # bytes. Recall this projection needs that the stamp lacks (a same-turn compaction dropped
                 # the copy a turn-start suppression relied on) is APPENDED: the stamp's other bytes (plugin
                 # context, gateway notes, a persist override) are never recomposed away.
-                _missing = request_recall(agent, [{"role": "user", "content": _api_content}], turn_recall)
-                if _missing:
-                    _api_content = compose_user_api_content(_api_content, _missing, "")
-                    _restamp_turn_row(agent, msg, _api_content)  # refused: wire only; the next turn re-judges
+                _missing = recall_state.missing_from(
+                    [{"role": "user", "content": msg.get("content"), "api_content": _api_content}], turn_recall)
+                _extended = compose_user_api_content(_api_content, _missing, "") if _missing else None
+                if _extended is not None:
+                    _api_content = _extended
+                    _restamp_turn_row(agent, msg, _extended)  # refused: wire only; the next turn re-judges
                 api_msg["content"] = _api_content
             else:
                 # Callers that bypass the prologue stamping, or a row whose whole recall was left out at
@@ -1955,7 +1913,7 @@ def build_api_messages(
                 )
                 if _composed is None:
                     pass
-                elif getattr(agent, "_turn_recall_left_out", False):
+                elif recall_state.left_out:
                     # Base would have stamped this recall at turn start, so it is sent even when the store
                     # refuses to record it (the next turn, replaying the committed bytes, re-judges).
                     _restamp_turn_row(agent, msg, _composed)

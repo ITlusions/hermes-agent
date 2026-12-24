@@ -388,8 +388,13 @@ class MemoryManager:
         return "\n\n".join(p for p in parts if p and p.strip())
 
     def skip_prefetch(self) -> None:
-        """Record (and log) that this turn asked no provider because its prompt carries no signal."""
-        self._recall_outcomes = dict.fromkeys((p.name for p in self._providers), RecallOutcome.SKIPPED)
+        """Record (and log) that this turn asked no provider because its prompt carries no signal, behind
+        the same gates as :meth:`prefetch_all` (a suppressed fork records nothing, a non-owner is refused)."""
+        self._recall_outcomes = {}
+        if self._fork_turn_hooks_suppressed():
+            return
+        outcome = RecallOutcome.SKIPPED if self._owner_allows("prefetch") else RecallOutcome.REFUSED
+        self._recall_outcomes = dict.fromkeys((p.name for p in self._providers), outcome)
         self._log_recall_outcomes()
 
     def recall_outcomes(self) -> dict[str, RecallOutcome]:
