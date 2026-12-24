@@ -81,22 +81,25 @@ export function generationDoneAt(providerLog, turnId) {
   return entry ? entry.done_t * 1000 : null
 }
 
+// A new chat in main, by the New chat chord (session.new, mod+N). Clicking the sidebar's New chat
+// button once main holds a chat opens the draft as a tab instead (Advanced mode, HADESK-437) and
+// leaves main's draft key unrotated, so round two and every later new chat would fail.
 export async function newChat(cdp) {
+  const before = await cdp.eval('window.__PERF_DRIVE__.freshDraftKey()')
+  const modifiers = process.platform === 'darwin' ? 4 : 2
+  const key = { key: 'n', code: 'KeyN', windowsVirtualKeyCode: 78, modifiers }
+  await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key })
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
   const ok = await cdp.eval(`(async () => {
-    const before = window.__PERF_DRIVE__.freshDraftKey()
-    const button = [...document.querySelectorAll('button[aria-label]')]
-      .find(el => /^(new chat|new session)$/i.test((el.getAttribute('aria-label') || '').trim()))
-    if (!button) return false
-    button.click()
     const deadline = performance.now() + 5000
-    while (performance.now() < deadline && window.__PERF_DRIVE__.freshDraftKey() === before) {
+    while (performance.now() < deadline && window.__PERF_DRIVE__.freshDraftKey() === ${JSON.stringify(before)}) {
       await new Promise(resolve => requestAnimationFrame(resolve))
     }
-    return window.__PERF_DRIVE__.freshDraftKey() !== before
+    return window.__PERF_DRIVE__.freshDraftKey() !== ${JSON.stringify(before)}
   })()`)
 
   if (!ok) {
-    throw new Error('could not open a new chat (no "New chat" button or the draft never rotated)')
+    throw new Error('could not open a new chat (the New chat chord never rotated the draft)')
   }
 
   await sleep(500)

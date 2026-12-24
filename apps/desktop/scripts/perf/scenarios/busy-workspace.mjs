@@ -32,33 +32,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { SELECTORS, sleep } from '../lib/cdp.mjs'
 import { frameHistogram, percentile } from '../lib/stats.mjs'
 
+import { newChat } from './first-progress.mjs'
+
 const DRAFT = 'keep this exact draft while the code streams: 42 apples, 7 pears.'
 const TOOL_HEAVY_PROMPT = 'busy workspace stream [replay:tool-heavy]'
 const STREAM_END = 'LONG-CODE-END'
 const TOOL_COMMAND = 'echo tool-heavy step'
 
 const round1 = n => (n === null || n === undefined ? null : Math.round(n * 10) / 10)
-
-async function newChat(cdp) {
-  const ok = await cdp.eval(`(async () => {
-    const before = window.__PERF_DRIVE__.freshDraftKey()
-    const button = [...document.querySelectorAll('button[aria-label]')]
-      .find(el => /^(new chat|new session)$/i.test((el.getAttribute('aria-label') || '').trim()))
-    if (!button) return false
-    button.click()
-    const deadline = performance.now() + 5000
-    while (performance.now() < deadline && window.__PERF_DRIVE__.freshDraftKey() === before) {
-      await new Promise(resolve => requestAnimationFrame(resolve))
-    }
-    return window.__PERF_DRIVE__.freshDraftKey() !== before
-  })()`)
-
-  if (!ok) {
-    throw new Error('could not open a new chat')
-  }
-
-  await sleep(400)
-}
 
 async function focusComposerEnd(cdp) {
   return cdp.eval(`(() => {
