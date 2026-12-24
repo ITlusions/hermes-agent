@@ -276,7 +276,7 @@ class _StubPersistence:
         self._lineage = dict(lineage or {})
         self.lineage = self
 
-    def resolve_resume_target(self, session_id):
+    def resolve_resume_target(self, session_id, *, strict=False):
         return self._lineage.get(session_id, session_id)
 
 

@@ -7363,7 +7363,7 @@ def test_completion_ownership_lineage_lookup_failure_fails_closed(monkeypatch):
     from terminal_backends.process_registry import process_registry
 
     class _BrokenDB:
-        def resolve_resume_target(self, _session_key):
+        def resolve_resume_target(self, _session_key, *, strict=False):
             raise RuntimeError("lineage database unavailable")
 
     session = _session(session_key="unrelated-live-session")
@@ -7523,7 +7523,7 @@ def test_notification_poller_delivers_owned_events(
     from terminal_backends.process_registry import process_registry
 
     class _CompressionDB:
-        def resolve_resume_target(self, key):
+        def resolve_resume_target(self, key, *, strict=False):
             return resolved_key if key == "old-parent-key" and resolved_key else key
 
     delivered = []
@@ -7906,7 +7906,7 @@ def test_run_prompt_submit_delivers_completion_owned_through_compression_lineage
     from terminal_backends.process_registry import process_registry
 
     class _CompressionDB:
-        def resolve_resume_target(self, key):
+        def resolve_resume_target(self, key, *, strict=False):
             return "new-child-key" if key == "old-parent-key" else key
 
     _configure_immediate_prompt_run(monkeypatch, tmp_path)
