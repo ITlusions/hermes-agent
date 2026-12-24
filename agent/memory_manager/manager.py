@@ -20,18 +20,14 @@ from typing import Any, Callable, Dict, List, Optional
 from agent.redact import redact_for_egress
 
 from agent.memory_caller_scope import SessionHistory, bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
-# Moved to agent.memory_context / agent.memory_manager_tools / session_rules.turns; still importable here because agent.memory_manager is a public
-# module for plugins (hermes_cli/data/plugin_api.json).
-from agent.memory_context import StreamingContextScrubber, build_memory_context_block, provider_visible_messages
+from agent.memory_context import provider_visible_messages
 from agent.memory_cron_retention import CronRunRetention
-from session_rules.turns import sanitize_context
-from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
-                                        memory_provider_tools_exposed, normalize_tool_schema)
-from agent.memory_provider import (MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, RecallOutcome, SessionMemory,
-                                   ctx_bound, spawn_context_thread)
+from agent.memory_manager.prefetch import ProviderPrefetch
+from agent.memory_manager_tools import normalize_tool_schema
+from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, RecallOutcome, SessionMemory, ctx_bound
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
-from agent.hook_output_spill import get_spill_config, spill_if_oversized
+from agent.hook_output_spill import get_spill_config
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -219,13 +215,13 @@ class MemoryManager:
     def __init__(self, *, external_prefetch_timeout: Optional[float] = None) -> None:
         self._providers: list[MemoryProvider] = []
         self._tool_to_provider: dict[str, MemoryProvider] = {}
-        self._external_prefetch_spill_config: Optional[dict[str, Any]] = None
         self._has_external: bool = False
         timeout = external_prefetch_timeout
         timeout = _EXTERNAL_PREFETCH_TIMEOUT_S if timeout is None else float(timeout)
         if timeout <= 0:
             raise ValueError("external_prefetch_timeout must be positive")
-        self._external_prefetch_timeout = timeout
+        # Prefetch execution and this turn's outcome per provider (why it injected what it did).
+        self._prefetch = ProviderPrefetch(self._PREFETCH_GATE, timeout)
         # Captured at build time, inside the profile scope the agent is built for.
         self._home_key = hermes_home_key()
         # Single-worker background executor for end-of-turn sync/prefetch, created lazily so
@@ -249,8 +245,6 @@ class MemoryManager:
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
-        # Provider name -> why its last prefetch injected what it did (replaced on every prefetch).
-        self._recall_outcomes: dict[str, RecallOutcome] = {}
 
     def _each_provider(self, label: str, call: Callable[[MemoryProvider], Any], *, level: int = logging.DEBUG,
                        providers: Optional[list[MemoryProvider]] = None, exc_info: bool = False) -> list[Any]:
@@ -318,7 +312,7 @@ class MemoryManager:
             if not (isinstance(memory, dict) and memory.get("prefetch_spill_enabled", False) is True):
                 # Off by default, but keep a ceiling so a runaway provider can't overflow the context.
                 spill_config["max_chars"] = max(spill_config["max_chars"] * 10, 100_000)
-            self._external_prefetch_spill_config = spill_config
+            self._prefetch.spill_config = spill_config
             self._has_external = True
 
         self._providers.append(provider)
@@ -370,19 +364,19 @@ class MemoryManager:
 
     def prefetch_all(self, query: str, *, session_id: str = "") -> str:
         """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
-        self._recall_outcomes = {}
+        self._prefetch.reset()
         if self._fork_turn_hooks_suppressed():
             return ""
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query:
             return ""
         if not self._owner_allows("prefetch"):
-            self._recall_outcomes = dict.fromkeys((p.name for p in self._providers), RecallOutcome.REFUSED)
+            self._prefetch.reset((p.name for p in self._providers), RecallOutcome.REFUSED)
             self._log_recall_outcomes()
             return ""
         clean_query = _redact_for_provider(clean_query)
         parts = self._each_provider(
-            "prefetch failed (non-fatal)", lambda p: self._prefetch_recording(p, clean_query, session_id=session_id),
+            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
         )
         self._log_recall_outcomes()
         return "\n\n".join(p for p in parts if p and p.strip())
@@ -390,84 +384,24 @@ class MemoryManager:
     def skip_prefetch(self) -> None:
         """Record (and log) that this turn asked no provider because its prompt carries no signal, behind
         the same gates as :meth:`prefetch_all` (a suppressed fork records nothing, a non-owner is refused)."""
-        self._recall_outcomes = {}
+        self._prefetch.reset()
         if self._fork_turn_hooks_suppressed():
             return
         outcome = RecallOutcome.SKIPPED if self._owner_allows("prefetch") else RecallOutcome.REFUSED
-        self._recall_outcomes = dict.fromkeys((p.name for p in self._providers), outcome)
+        self._prefetch.reset((p.name for p in self._providers), outcome)
         self._log_recall_outcomes()
 
     def recall_outcomes(self) -> dict[str, RecallOutcome]:
         """Per provider, why the last :meth:`prefetch_all` injected what it did (empty when it asked no one)."""
-        return dict(self._recall_outcomes)
+        return dict(self._prefetch.outcomes)
 
     def _log_recall_outcomes(self) -> None:
-        if self._recall_outcomes:
-            logger.info("Memory recall outcome: %s",
-                        ", ".join(f"{name}={outcome.value}" for name, outcome in self._recall_outcomes.items()))
-
-    def _prefetch_recording(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
-        """``_prefetch_provider``, which records its outcome; a raise leaves FAILED for ``_each_provider`` to log."""
-        self._recall_outcomes[provider.name] = RecallOutcome.FAILED
-        return self._prefetch_provider(provider, query, session_id=session_id)
-
-    def _recalled(self, provider: MemoryProvider, outcome: RecallOutcome, result: str = "") -> str:
-        self._recall_outcomes[provider.name] = outcome
-        return result
+        if outcomes := self._prefetch.outcomes:
+            logger.info("Memory recall outcome: %s", ", ".join(f"{name}={code.value}" for name, code in outcomes.items()))
 
     def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
-        """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
-        call keeps running on its daemon thread; _PREFETCH_GATE decides whether later turns call again."""
-        if provider.name == "builtin":
-            result = provider.prefetch(query, session_id=session_id) or ""
-            return self._recalled(provider, RecallOutcome.RECALLED if result.strip() else RecallOutcome.NO_MATCH, result)
-
-        result_box: dict[str, Any] = {}
-
-        key = self._registry_key(provider)
-
-        def _run() -> None:
-            try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
-            except Exception as exc:  # pragma: no cover - re-raised by caller
-                result_box["error"] = exc
-            finally:
-                self._PREFETCH_GATE.leave(key, thread, ok="error" not in result_box)
-
-        thread = spawn_context_thread(_run, name=f"memory-prefetch-{provider.name}")
-        skipped = self._PREFETCH_GATE.enter(key, thread, self._external_prefetch_timeout)
-        if skipped:
-            logger.debug("Memory provider '%s' prefetch skipped (%d stuck, %d in flight)",
-                         provider.name, *skipped[:2])
-            return self._recalled(provider, RecallOutcome.SKIPPED_STUCK)
-        try:
-            thread.start()
-        except RuntimeError:
-            # Never started, so its finally never runs: drop the entry or it would count forever.
-            self._PREFETCH_GATE.leave(key, thread, ok=False)
-            raise
-
-        thread.join(self._external_prefetch_timeout)
-        if thread.is_alive():
-            logger.warning(
-                "Memory provider '%s' prefetch timed out after %.1fs; the call keeps running in the "
-                "background (later turns may skip it while the provider stays stuck)", provider.name,
-                self._external_prefetch_timeout,
-            )
-            return self._recalled(provider, RecallOutcome.TIMED_OUT)
-
-        if "error" in result_box:
-            raise result_box["error"]
-        result = result_box.get("value", "")
-        if not result.strip():
-            return self._recalled(provider, RecallOutcome.NO_MATCH, result)
-        # Opt-in spill limits recall replayed with the user turn's api_content;
-        # the registration snapshot leaves provider-ranked results intact by default.
-        spilled = spill_if_oversized(
-            result, session_id=session_id, source=f"{provider.name} memory prefetch output",
-            config=self._external_prefetch_spill_config,
-        )
-        return self._recalled(provider, RecallOutcome.RECALLED if spilled == result else RecallOutcome.TRUNCATED, spilled)
+        """One provider's recall for ``query``, its outcome recorded (``prefetch.ProviderPrefetch``)."""
+        return self._prefetch.run(provider, query, session_id=session_id, key=self._registry_key(provider))
 
     def describe_recall(self) -> str:
         """Deterministic recall indicator line (e.g. ``"🧠 Provider — recalled 3 memories"``); ``""`` if none.

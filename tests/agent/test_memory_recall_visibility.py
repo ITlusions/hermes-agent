@@ -250,7 +250,7 @@ def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
     provider = _ScriptedProvider(RECALL_V1, raises=True)
     agent = _FakeAgent()
     agent._memory_manager = _manager(provider)
-    agent._memory_manager._recall_outcomes = {"scripted": RecallOutcome.RECALLED}
+    agent._memory_manager._prefetch.outcomes = {"scripted": RecallOutcome.RECALLED}
     with caplog.at_level(logging.INFO, logger="agent.memory_manager"):
         ctx = _build(agent, user_message="thanks", conversation_history=_prior_turn(RECALL_V1))
     assert ctx.ext_prefetch_cache == ""
