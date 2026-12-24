@@ -286,13 +286,17 @@ plugin-hook spilling are unaffected. See
 
 A prefetched block rides the user turn it was injected into and is replayed with that turn on every
 later request, until compression drops or summarizes it. So before injecting, Hermes leaves out any
-self-contained bullet (`- text`, no indented continuation lines) that a recall block the next request
-still sends already shows **under the same heading**, and injects nothing when every line of the new
-block is already visible. A bullet is only left out while it is still the latest word: if a later
-block shows a line your provider no longer returns (a possible correction), the earlier lines are
-injected again, so a value that changes back appears at the end of the conversation. Return the same
-text for the same fact and a corrected fact as changed text: a changed line always passes, and an
-unchanged one comes back once the turn that showed it is compressed away or no longer replayed.
+fact that a recall block the next request still sends already shows. A fact is a bullet (`- text`)
+together with every indented line beneath it (details, provenance, a loose list's indented line),
+under **the same heading path**: every non-bullet line at column 0 above it in your block (headings,
+labels, prose). A changed detail, or the same bullet under another parent heading, is a new fact.
+Nothing is injected when every fact and heading of the new block is already visible. A fact is only
+left out while it is still the latest word: if a later block shows a fact your provider no longer
+returns (a possible correction), the earlier facts are injected again, so a value that changes back
+appears at the end of the conversation. Return the same text for the same fact and a corrected fact
+as changed text: a changed fact always passes, and an unchanged one comes back once the turn that
+showed it is compressed away or no longer replayed. Multimodal turns and context engines that
+override `select_context()` always receive the full recall.
 
 ### Recall outcomes
 
