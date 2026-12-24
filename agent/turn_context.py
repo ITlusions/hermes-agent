@@ -1960,7 +1960,9 @@ def build_api_messages(
                     # refuses to record it (the next turn, replaying the committed bytes, re-judges).
                     _restamp_turn_row(agent, msg, _composed)
                     api_msg["content"] = _composed
-                elif _backfill_committed_api_content(agent, msg, _composed):
+                elif (_restamp_turn_row if turn_recall else _backfill_committed_api_content)(agent, msg, _composed):
+                    # With recall in it, an unflushed row (e.g. the alternation repair just folded a prior
+                    # row into it and dropped both sidecars) carries the sent bytes to its flush.
                     api_msg["content"] = _composed
         elif msg is overlay:
             # No row proves this turn (a context engine rebuilt the rows): nothing durable is overridden, but the

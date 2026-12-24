@@ -239,10 +239,12 @@ def test_a_turn_with_no_reply_still_ends_on_one_current_copy_of_its_recall(betwe
     # iteration's alternation repair folds that row into this prompt (dropping its sidecar and recall
     # block) or keeps it apart (#175207 keeps runtime notices separate), the request shows the recall once.
     _, h, _ = _send([], ASK, CH36)
-    injected, _, wire = _send(h[:-1] + between, ASK, CH36)
+    injected, transcript, wire = _send(h[:-1] + between, ASK, CH36)
     assert sum("firmware 2.1" in str(m["content"]) for m in wire) == 1
     assert _latest_sent(wire, "- verified fix") == "- verified fix: pin channel 36"
     assert injected in ("", CH36)
+    if injected:  # this row sent the recall: it records those bytes for its flush (the repair dropped its sidecar)
+        assert [m for m in transcript if m.get("role") == "user"][-1].get("api_content") == wire[-1]["content"]
 
 
 def test_a_trivial_turn_records_skipped_without_asking_a_provider(caplog):
