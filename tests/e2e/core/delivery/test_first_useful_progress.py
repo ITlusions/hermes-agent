@@ -13,9 +13,12 @@ Contracts:
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import pytest
 
-from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, run_fixtures
+from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, Replay, run_fixtures, timeline
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX process-group gateway harness
 
@@ -49,3 +52,19 @@ def test_heartbeat_boilerplate_never_counts_as_evidence_and_a_stalled_send_is_no
     assert stalled.generation_ms is not None and stalled.final_ms is not None, stalled
     assert stalled.delivery_stall_ms is not None and stalled.delivery_stall_ms >= 2000, stalled
     assert stalled.generation_ms <= stalled.final_ms - 2000, stalled
+
+
+@pytest.mark.parametrize(("final_after_done", "stall", "raw"), [(0.040, 40, 40), (-0.050, 0, -50)])
+def test_delivery_stall_keeps_its_sign_beside_the_floored_value(tmp_path, final_after_done, stall, raw):
+    # Journals for one finished turn: inbound at t0, the model done at t0+2 s, the answer shown
+    # final_after_done later. A negative gap is a clock or log offset; only the raw value shows it.
+    replay = Replay("tok", "sleep 1", "ANSWER-TEXT for the stall check")
+    t0 = 1_000.0
+    (tmp_path / "platform.jsonl").write_text(json.dumps(
+        {"kind": "post", "platform": "fk", "chat_id": "c", "message_id": "m1", "t": t0 + 2 + final_after_done,
+         "text": replay.answer}) + "\n")
+    gw = SimpleNamespace(spool=tmp_path, ops=lambda: [
+        {"op": "inbound", "platform": "fk", "chat_id": "c", "message_id": "in1", "t": t0}])
+    llm = SimpleNamespace(requests=[{"replay_token": "tok", "done_t": t0 + 2}])
+    t = timeline(gw, llm, replay, fixture="pure", platform="fk", chat_id="c", message_id="in1")
+    assert (t.generation_ms, t.delivery_stall_ms, t.delivery_stall_raw_ms) == (2000, stall, raw), t
