@@ -40,15 +40,29 @@ def _notif_live_session_matches(keys, exclude: dict | None = None) -> bool:
         False)
 
 
-def _notif_resolve_event_key(evt_key: str, session: dict | None = None) -> str:
+def _notif_live_profile_sibling(session: dict) -> bool:
+    """Another non-finalized live session on ``session``'s profile store, the only place its continuation can live."""
+    home = str(session.get("profile_home") or "")
+    return _notif_locked_sessions(
+        lambda ss: any(s is not session and not s.get("_finalized") and str(s.get("profile_home") or "") == home
+                       for s in ss.values()),
+        False)
+
+
+def _notif_resolve_event_key(evt_key: str, session: dict, current_keys: set) -> str | None:
     """Resolve a compression-rotated session key to its continuation tip (or itself). Looked up in
     ``session``'s own store: a named-profile session's lineage lives in ``profiles/<x>/state.db``,
-    where the launch handle cannot see it."""
-    try:
-        with _session_db(session or {}) as db, _persistence_for(db) as persistence:
-            return (persistence.lineage.resolve_resume_target(evt_key) if persistence is not None else evt_key) or evt_key
-    except Exception:
+    where the launch handle cannot see it. An unreadable store is unknown lineage, not "no continuation":
+    None when ``evt_key`` is this session's own key and a live sibling could be its tip (a stale parent
+    tab must not take the tip's event); the sole live tab on its profile still claims its own key."""
+    if evt_key in current_keys and not _notif_live_profile_sibling(session):
         return evt_key
+    try:
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            return (persistence.lineage.resolve_resume_target(evt_key) if persistence is not None else evt_key) or evt_key
+    except Exception:  # every poller retries each pass: debug, or a locked store floods the log
+        logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)
+        return None if evt_key in current_keys else evt_key
 
 
 def _notification_event_belongs_elsewhere(sid: str, session: dict, evt: dict) -> bool:
@@ -69,7 +83,9 @@ def _notification_event_belongs_elsewhere(sid: str, session: dict, evt: dict) ->
     # Compression can rotate AIAgent.session_id while the detached child is still running: map the event's original
     # key to its continuation tip so it reaches the live session instead of becoming an orphan any poller may consume.
     # A live continuation wins over the compressed parent, else a stale parent tab could consume the event first.
-    resolved_key = _notif_resolve_event_key(evt_key, session)
+    resolved_key = _notif_resolve_event_key(evt_key, session, current_keys)
+    if resolved_key is None:  # lineage unreadable, a live sibling may be the tip: requeue until the store reads
+        return True
     if resolved_key != evt_key:
         if resolved_key in current_keys:
             return False
@@ -114,7 +130,10 @@ def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool
         return True
     evt_key = str(evt.get("session_key") or "")
     current_keys = _notif_current_keys(sid, session)
-    return bool(evt_key) and (evt_key in current_keys or _notif_resolve_event_key(evt_key, session) in current_keys)
+    if not evt_key:
+        return False
+    resolved_key = _notif_resolve_event_key(evt_key, session, current_keys)
+    return resolved_key is not None and (evt_key in current_keys or resolved_key in current_keys)
 
 
 def _notification_event_requires_owner(evt: dict) -> bool:

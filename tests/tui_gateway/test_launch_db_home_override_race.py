@@ -238,3 +238,118 @@ def test_foreign_profile_poller_requeues_event_owned_through_another_profiles_li
         with server._sessions_lock:
             server._sessions.clear()
             server._sessions.update(saved)
+
+
+class _FlakyLineageStore:
+    """Fails the real lineage SQL read (``database is locked``) while ``failing``; counts the failures it raised."""
+
+    def __init__(self, monkeypatch):
+        import sqlite3
+        from persistence.sqlite.conversation import lineage
+
+        real = lineage.resolve_resume_session_id
+        self.failing, self.failures = False, 0
+
+        def _resolve(holder, session_id):
+            if self.failing:
+                self.failures += 1
+                raise sqlite3.OperationalError("database is locked")
+            return real(holder, session_id)
+        monkeypatch.setattr(lineage, "resolve_resume_session_id", _resolve)
+
+
+def _compressed_profile(tmp_path):
+    """A named profile whose ``parent`` session was compressed into the live tip ``child``."""
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    with open_persistence(profile_scope(home=home)) as db:
+        db.sessions.create(NewSession(session_id="parent", source="tui", model="m"))
+        db.messages.append("parent", NewMessage(role="user", content="hello"))
+        db.sessions.end("parent", "compression")
+        db.sessions.create(NewSession(session_id="child", source="tui", model="m", parent_session_id="parent"))
+    return home
+
+
+def _live_tab(home, key):
+    import threading
+    return {"profile_home": str(home), "session_key": key, "agent": None,
+            "history_lock": threading.RLock(), "running": False}
+
+
+@pytest.fixture()
+def notif_poller_env(launch_db_env, monkeypatch):
+    """Isolated tab registry, drained completion queue and recorded status rows for ``_notif_handle_event``."""
+    from terminal_backends.process_registry import process_registry
+    queue = process_registry.completion_queue
+    while not queue.empty():
+        queue.get_nowait()
+    status_rows = []
+    monkeypatch.setattr(server, "_emit", lambda event, sid, payload=None: status_rows.append((event, sid)))
+    with server._sessions_lock:
+        saved = dict(server._sessions)
+        server._sessions.clear()
+    try:
+        yield process_registry, status_rows
+    finally:
+        while not queue.empty():
+            queue.get_nowait()
+        with server._sessions_lock:
+            server._sessions.clear()
+            server._sessions.update(saved)
+
+
+def _route(registry, sid, session, evt):
+    """One poller dequeue of ``evt`` by tab ``sid``; returns the results it accepted for this tab's turn."""
+    accepted = []
+    assert server._notif_handle_event(sid, session, evt, set(), registry, lambda e: "result", None, accepted) is True
+    return accepted
+
+
+def test_unreadable_lineage_never_hands_the_tips_result_to_the_stale_parent_tab(
+        notif_poller_env, tmp_path, monkeypatch):
+    """A stale parent tab and its live compression tip share a profile. While the profile store cannot be
+    read, an event keyed on the parent must go back to the queue, not to the parent tab (main read the
+    failure as "no continuation" and the parent tab claimed it for good); once the store reads again the
+    tip takes it, once."""
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    stale_parent, tip = _live_tab(home, "parent"), _live_tab(home, "child")
+    with server._sessions_lock:
+        server._sessions.update({"uiParent": stale_parent, "uiTip": tip})
+    store = _FlakyLineageStore(monkeypatch)
+    evt = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d1", "results": []}
+
+    store.failing = True
+    assert _route(registry, "uiParent", stale_parent, dict(evt)) == []
+    assert server._session_owns_notification_event("uiParent", stale_parent, evt) is False
+    assert store.failures >= 1  # the lineage read really failed
+    assert registry.completion_queue.qsize() == 1  # handed back, not consumed
+    assert status_rows == []
+
+    store.failing = False
+    requeued = registry.completion_queue.get_nowait()
+    assert server._notification_event_belongs_elsewhere("uiParent", stale_parent, requeued) is True
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, requeued)] == ["d1"]
+    assert status_rows == [("status.update", "uiTip")]
+    assert registry.completion_queue.empty()
+
+
+def test_sole_live_tab_still_claims_its_own_key_while_lineage_is_unreadable(notif_poller_env, tmp_path, monkeypatch):
+    """With no other live tab on its profile, a tab whose key is the event's key keeps delivering while the
+    store is unreadable: failing closed must not stall single-tab users. A tab on another profile is not a
+    sibling (lineage never crosses stores)."""
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    other_home = tmp_path / "profiles" / "other"
+    other_home.mkdir()
+    sole = _live_tab(home, "parent")
+    with server._sessions_lock:
+        server._sessions.update({"uiSole": sole, "uiOther": _live_tab(other_home, "unrelated")})
+    store = _FlakyLineageStore(monkeypatch)
+    store.failing = True
+    evt = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d2", "results": []}
+
+    assert server._session_owns_notification_event("uiSole", sole, evt) is True
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiSole", sole, dict(evt))] == ["d2"]
+    assert status_rows == [("status.update", "uiSole")]
+    assert registry.completion_queue.empty()
