@@ -20,10 +20,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
-from agent.memory_context import (  # composition helpers stay importable from here
-    TurnRecall, compose_multimodal_context_part, compose_user_api_content, sanitize_context,
-    with_ephemeral_context as _with_ephemeral_context,
-)
+from agent import memory_context
+# compose_user_api_content: a pinned catalog plugin also imports it from here (scripts/ci/catalog_core_imports).
+from agent.memory_context import TurnRecall, compose_user_api_content, sanitize_context
 from agent.memory_provider import is_trivial_prompt
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text, message_uid_or_none,
@@ -1393,7 +1392,7 @@ def _append_multimodal_context(
     message, so without this a resumed session replays a view the model never saw. Same
     ``_row_id``-under-lock protocol as the string sidecar backfill; the row keeps its writer's
     shape (compaction inserted the raw parts, a flush the text projection)."""
-    _mm_ctx = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+    _mm_ctx = memory_context.compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
     if _mm_ctx:
         _stamp_typed_ask_once(agent, turn_user_msg)
     # A stamp means injected context landed on the parts (here or as gateway notes): backfill either way.
@@ -1925,7 +1924,7 @@ def build_api_messages(
         elif msg is overlay:
             # No row proves this turn (a context engine rebuilt the rows): nothing durable is overridden, but the
             # turn's ephemeral context still reaches the request (wire copy only), on every iteration.
-            api_msg["content"] = _with_ephemeral_context(api_msg.get("content"), turn_recall, plugin_user_context)
+            api_msg["content"] = memory_context.with_ephemeral_context(api_msg.get("content"), turn_recall, plugin_user_context)
         elif (
             isinstance(_api_content, str) and _api_content
             and msg.get("role") in ("user", "assistant")

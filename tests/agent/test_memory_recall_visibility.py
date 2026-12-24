@@ -22,7 +22,8 @@ from agent.memory_context import drop_visible_recall
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider, RecallOutcome
 from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
-from agent.turn_context import build_api_messages, compose_user_api_content
+from agent.memory_context import compose_user_api_content
+from agent.turn_context import build_api_messages
 from agent.turn_iteration_prep import _reanchor
 from tests.agent.test_turn_context import _FakeAgent, _build
 
