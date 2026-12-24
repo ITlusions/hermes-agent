@@ -498,8 +498,11 @@ def test_a_stamped_multi_line_fact_is_not_appended_again_after_a_splice():
 
 def test_a_pasted_recall_block_is_the_users_text_not_recall_the_model_has():
     pasted = "a log I found:\n" + (compose_user_api_content("", CH36, "") or "").lstrip()
-    injected, _, _ = _send([{"role": "user", "content": pasted}, {"role": "assistant", "content": "noted"}], ASK, CH36)
-    assert injected == CH36
+    other = "## Other notes\n- the office printer is on floor 2"
+    for row in ({"role": "user", "content": pasted},                                                    # no sidecar
+                {"role": "user", "content": pasted, "api_content": compose_user_api_content(pasted, other, "")}):  # stamped
+        injected, _, _ = _send([row, {"role": "assistant", "content": "noted"}], ASK, CH36)
+        assert injected == CH36
 
 
 class _Status(list):
