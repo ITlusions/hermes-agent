@@ -30,6 +30,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 
 import { SELECTORS, sleep } from '../lib/cdp.mjs'
+import { assertComposerHolds, waitForComposerReady } from '../lib/composer-ready.mjs'
 import { frameHistogram, percentile } from '../lib/stats.mjs'
 
 import { newChat } from './first-progress.mjs'
@@ -56,9 +57,13 @@ async function focusComposerEnd(cdp) {
   })()`)
 }
 
-async function send(cdp, text) {
+// Typed only once the composer can take it (a fresh home's Discovery splash is closed first), and
+// submitted only once the composer holds it; called after newChat() since the Welcome page has none.
+export async function send(cdp, text, { readyTimeoutMs = 30000 } = {}) {
+  await waitForComposerReady(cdp, { timeoutMs: readyTimeoutMs })
   await focusComposerEnd(cdp)
   await cdp.send('Input.insertText', { text })
+  await assertComposerHolds(cdp, text)
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
 }
@@ -96,18 +101,18 @@ export function streamDoneAt(providerLog, turnId) {
 }
 
 // Open chat B, then chat A with the tool-heavy turn; return their routes and titles.
-async function seedChats(cdp, token) {
+async function seedChats(cdp, token, { readyTimeoutMs }) {
   // Rows and threads are found by these per-run needles, never by list position.
   const titleB = `busy B ${token}`
   const titleA = `turn:${token}`
   await newChat(cdp)
-  await send(cdp, titleB)
+  await send(cdp, titleB, { readyTimeoutMs })
   await waitFor(cdp, threadHas('done'), 30000, 'chat B answered')
   const hashB = await cdp.eval('location.hash')
 
   await newChat(cdp)
   const sentAt = Date.now()
-  await send(cdp, `[${titleA}] ${TOOL_HEAVY_PROMPT}`)
+  await send(cdp, `[${titleA}] ${TOOL_HEAVY_PROMPT}`, { readyTimeoutMs })
   await waitFor(cdp, `location.hash !== ${JSON.stringify(hashB)} && location.hash.length > 3`, 30000, 'chat A routed')
   const hashA = await cdp.eval('location.hash')
 
@@ -151,22 +156,40 @@ const startBackground = (busy, reviewCwd) => `(() => {
       window.__PERF_DRIVE__.rightPaneWrite(procId, 'background result ' + n + ' ' + 'x'.repeat(60) + '\\r\\n')
     }
   }, 50)
+  // sample every 2 s too, far inside the ~17 s a 40-column pane takes to evict a write
+  window.__BUSY__.sampler = setInterval(() => { ${SAMPLE_TERMINALS}.catch(() => {}) }, 2000)
   return pane.procIds.length
 })()`
 
-// Lines each agent terminal's own xterm buffer holds (a mounted writer), counts only.
-const TERMINAL_LINES = `(async () => {
+// Each agent terminal's own xterm buffer (a mounted writer): the background lines it holds now
+// (lines) and every distinct write it has shown at any sample so far (seen). Scrollback is
+// bounded (1,000 rows) and a narrow pane wraps each line, so old writes are evicted on a slow host;
+// delivery is judged on seen, never on what is still held.
+// Sequence numbers of the whole background writes in a terminal's text: wrapped rows are joined, so
+// a write evicted mid-line never matches and a whole one always does. Self-contained: serialized
+// into the page.
+export function writesShown(text) {
+  return [...String(text).replace(/\n/g, '').matchAll(/background result (\d+) ?x{60}/g)].map(m => Number(m[1]))
+}
+
+export const SAMPLE_TERMINALS = `(async () => {
   const pane = window.__BUSY__?.pane
-  if (!pane) return []
+  if (!pane) return null
   const buffer = await import('/src/app/right-sidebar/terminal/buffer.ts')
-  const counts = pane.terminalIds.slice(1).map(id => {
+  const seen = window.__BUSY__.seen = window.__BUSY__.seen || {}
+  const lines = pane.terminalIds.slice(1).map(id => {
     buffer.setActiveTerminalId(id)
     const read = buffer.readActiveTerminal({ start: 0, count: 100000 })
-    return read ? (read.text.match(/background result/g) || []).length : -1
+    if (!read) return -1
+    const set = seen[id] = seen[id] || new Set()
+    const found = (${writesShown.toString()})(read.text)
+    for (const n of found) set.add(n)
+    return found.length
   })
   buffer.setActiveTerminalId(pane.terminalIds.at(-1))
-  return { written: window.__BUSY__.bgWrites ?? 0, lines: counts }
+  return { written: window.__BUSY__.bgWrites ?? 0, lines, seen: pane.terminalIds.slice(1).map(id => seen[id]?.size ?? -1) }
 })()`
+const TERMINAL_LINES = SAMPLE_TERMINALS
 
 // Stops the background writer and the recorders; the pane stays up so its buffers can drain.
 const STOP_RECORDERS = `(() => {
@@ -174,6 +197,7 @@ const STOP_RECORDERS = `(() => {
   if (!rec) return { frames: [], keys: [] }
   rec.running = false
   clearInterval(rec.bg)
+  clearInterval(rec.sampler)
   rec.keyObserver.disconnect()
   return { frames: rec.frames, keys: rec.keys }
 })()`
@@ -286,7 +310,7 @@ async function survivors(cdp, hashA) {
 const COUNT_TOOL_ROWS = `(() => (document.querySelector(${JSON.stringify(SELECTORS.threadContent)})?.innerText || '').split(${JSON.stringify(TOOL_COMMAND)}).length - 1)()`
 
 async function measure(cdp, mode, ctx) {
-  const { cps, reviewCwd, pendingFile, profile, seeded } = ctx
+  const { cps, reviewCwd, pendingFile, profile, seeded, readyTimeoutMs } = ctx
   const busy = mode === 'busy'
   const { hashA, hashB, titleA, titleB } = seeded
   const spans = {}
@@ -296,6 +320,8 @@ async function measure(cdp, mode, ctx) {
   await sleep(300)
   const pinnedBefore = await cdp.eval(PINNED)
 
+  // Gate before the draft only: what lands of it under load is the measurement (draft_exact).
+  await waitForComposerReady(cdp, { timeoutMs: readyTimeoutMs })
   await focusComposerEnd(cdp)
   const intervalMs = Math.max(1, Math.round(1000 / cps))
   const typeStart = Date.now()
@@ -346,7 +372,7 @@ async function measure(cdp, mode, ctx) {
 async function runMode(cdp, mode, opts) {
   const busy = mode === 'busy'
   const token = `${mode}${Date.now().toString(36)}`
-  const seeded = await seedChats(cdp, token)
+  const seeded = await seedChats(cdp, token, opts)
 
   if (busy) {
     await waitFor(cdp, threadHas('def step_3'), 60000, 'code block streaming after the tool calls')
@@ -445,7 +471,9 @@ export function missingLoad(m) {
   if (!live(m.terminal_lines_while_typing) || !live(m.terminal_lines_at_end)) {
     out.push(`busy: an agent terminal never received output (${JSON.stringify(m.terminal_lines_at_end.lines)})`)
   }
-  if (m.terminal_lines_drained.lines.some(n => n !== m.terminal_lines_drained.written)) {
+  // Every write shown at some sample, not every write still held: scrollback evicts old rows.
+  const { seen, written } = m.terminal_lines_drained
+  if (!Array.isArray(seen) || seen.length < 2 || seen.some(n => n !== written)) {
     out.push(`busy: background output lost (${JSON.stringify(m.terminal_lines_drained)})`)
   }
   if (Object.values(m.stream_overlapped).some(v => v === null)) out.push('busy: no stream completion for this turn in --provider-log')
@@ -474,7 +502,8 @@ export default {
 
     await cdp.send('Runtime.enable')
 
-    const ctx = { cps, reviewCwd, pendingFile, profile, providerLog }
+    const readyTimeoutMs = Number(opts['ready-timeout-ms'] ?? 30000)
+    const ctx = { cps, reviewCwd, pendingFile, profile, providerLog, readyTimeoutMs }
     const quiet = await runMode(cdp, 'quiet', ctx)
     const busy = await runMode(cdp, 'busy', ctx)
     const metrics = {}

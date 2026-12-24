@@ -1,3 +1,4 @@
+import { Terminal } from '@xterm/xterm'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,8 +7,9 @@ import { describe, expect, it } from 'vitest'
 
 import { waitForComposerReady } from './perf/lib/composer-ready.mjs'
 import { progressTimeline } from './perf/lib/progress.mjs'
-import { brokenState, missingLoad, streamDoneAt } from './perf/scenarios/busy-workspace.mjs'
-import { generationDoneAt } from './perf/scenarios/first-progress.mjs'
+import { brokenState, missingLoad, send, streamDoneAt, writesShown } from './perf/scenarios/busy-workspace.mjs'
+import { generationDoneAt, holdGate } from './perf/scenarios/first-progress.mjs'
+import { makeTerminalReader } from '../src/app/right-sidebar/terminal/buffer.ts'
 
 const SUBMIT = 1_000_000
 
@@ -105,7 +107,7 @@ describe('first useful progress timeline', () => {
 })
 
 describe('busy workspace run validity', () => {
-  const lines = { written: 40, lines: [40, 40] }
+  const lines = { written: 40, lines: [40, 40], seen: [40, 40] }
   const busyRun = (overrides = {}) => ({
     draft_exact: [true, true],
     dropped_edits: 0,
@@ -180,5 +182,119 @@ describe('composer readiness gate', () => {
     await expect(waitForComposerReady(page, { timeoutMs: 1000, ...fakeClock() })).rejects.toThrow(
       /composer not ready after 1000 ms: .*"focused":false/
     )
+  })
+})
+
+describe('busy workspace background delivery', () => {
+  // Real xterm with the agent terminal's 1,000-row scrollback in a narrow pane: each write wraps, so
+  // old writes are evicted long before 540 have arrived. Sampled every 40 writes (2 s at 50 ms).
+  async function deliver(cols, { drop = null } = {}) {
+    const term = new Terminal({ allowProposedApi: true, cols, rows: 24, scrollback: 1000 })
+    const read = makeTerminalReader(term)
+    const seen = new Set()
+    let held = 0
+
+    for (let n = 1; n <= 540; n++) {
+      if (n !== drop) {
+        await new Promise(resolve => term.write(`background result ${n} ${'x'.repeat(60)}\r\n`, resolve))
+      }
+
+      if (n % 40 === 0 || n === 540) {
+        const found = writesShown(read({ start: 0, count: 100000 }).text)
+        found.forEach(x => seen.add(x))
+        held = found.length
+      }
+    }
+
+    term.dispose()
+
+    return { written: 540, lines: [held, held], seen: [seen.size, seen.size] }
+  }
+
+  const run = drained => ({
+    agent_terminals: 2,
+    terminal_lines_while_typing: drained,
+    terminal_lines_at_end: drained,
+    terminal_lines_drained: drained,
+    tool_rows_in_a: 4,
+    stream_overlapped: { typing: true }
+  })
+
+  it.each([50, 40, 16])('counts every write once it was shown, though scrollback evicted it (%i columns)', async cols => {
+    const drained = await deliver(cols)
+
+    expect(drained.lines[0]).toBeLessThan(540) // evicted: the old held-lines check failed this run
+    expect(drained.seen).toEqual([540, 540])
+    expect(missingLoad(run(drained))).toEqual([])
+  })
+
+  it('still fails a run where one write never arrived', async () => {
+    const drained = await deliver(40, { drop: 300 })
+
+    expect(drained.seen).toEqual([539, 539])
+    expect(missingLoad(run(drained)).join()).toMatch(/background output lost/)
+  })
+})
+
+describe('busy workspace typing gate', () => {
+  // A fresh home: the Discovery splash holds focus until Escape; text typed before lands nowhere.
+  const splashPage = () => {
+    const page = { splash: true, composer: '', keys: [] }
+    page.eval = async expr => {
+      if (expr.includes('sessionsSettled')) {
+        return { connected: true, sessionsSettled: true, splash: page.splash ? 'first-time' : null, composer: true,
+          inert: page.splash, focused: !page.splash }
+      }
+
+      if (expr.includes('holds:')) {
+        const tail = JSON.parse(expr.match(/includes\((".*?")\)/)[1])
+
+        return { holds: page.composer.includes(tail), composerLength: page.composer.length, activeElement: null, splash: null }
+      }
+
+      return true
+    }
+    page.send = async (method, params) => {
+      if (method === 'Input.insertText' && !page.splash) page.composer += params.text
+      if (method === 'Input.dispatchKeyEvent' && params.type === 'keyDown') {
+        page.keys.push({ key: params.key, composer: page.composer })
+        if (params.key === 'Escape') page.splash = false
+      }
+    }
+
+    return page
+  }
+
+  it('closes the splash before typing and submits only what the composer holds', async () => {
+    const page = splashPage()
+
+    await send(page, 'busy B run1', { readyTimeoutMs: 5000 })
+
+    expect(page.keys).toEqual([{ key: 'Escape', composer: '' }, { key: 'Enter', composer: 'busy B run1' }])
+  })
+})
+
+describe('stalled fixture hold trigger', () => {
+  const event = (type, session, payload) => JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type, session_id: session, payload } })
+
+  it("starts only on the measured turn's own answer, even split across deltas", () => {
+    const gate = holdGate('REPLAY-ANSWER')
+    const frames = [
+      event('tool.start', 's-now', { name: 'terminal' }),                       // the turn's session, first event
+      JSON.stringify({ jsonrpc: '2.0', id: 7, result: { sessions: [{ id: 's-old', preview: 'REPLAY-ANSWER old' }] } }),
+      event('message.delta', 's-old', { text: 'REPLAY-ANSWER from another chat' }),
+      event('tool.complete', 's-now', { name: 'terminal' }),
+      event('message.delta', 's-now', { text: 'REPLAY-AN' }),
+      event('message.delta', 's-now', { text: 'SWER the result' })
+    ]
+
+    expect(frames.map(gate)).toEqual([false, false, false, false, false, true])
+  })
+
+  it('starts on message.complete when no delta carried the marker', () => {
+    const gate = holdGate('REPLAY-ANSWER')
+
+    expect([event('message.start', 's1'), event('message.complete', 's1', { text: 'REPLAY-ANSWER done' })].map(gate))
+      .toEqual([false, true])
   })
 })

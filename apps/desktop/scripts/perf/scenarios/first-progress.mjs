@@ -105,11 +105,48 @@ export async function newChat(cdp) {
   await sleep(500)
 }
 
+// Which inbound frame starts the stalled fixture's hold: only the measured turn's own answer. Its
+// session is the first one an event names after arming (every other chat is idle by then); answer
+// events (message.delta / message.complete) of that session accumulate text until the marker shows,
+// so a marker split across deltas still starts it. A session.active_list reply's previews, another
+// session's answer and the turn's own tool row never do. Self-contained: serialized into the page.
+export function holdGate(marker) {
+  let session = null
+  let text = ''
+
+  return data => {
+    let frame
+
+    try {
+      frame = JSON.parse(data)
+    } catch {
+      return false
+    }
+
+    const params = frame && frame.method === 'event' ? frame.params : null
+
+    if (!params || typeof params.type !== 'string') {
+      return false
+    }
+
+    session = session ?? params.session_id ?? null
+
+    if (params.session_id !== session || (params.type !== 'message.delta' && params.type !== 'message.complete')) {
+      return false
+    }
+
+    const chunk = String((params.payload && params.payload.text) || '')
+    text = params.type === 'message.complete' ? text + '\n' + chunk : text + chunk
+
+    return text.includes(marker)
+  }
+}
+
 // The Reconnect action's path: re-dial the active gateway, then wait for the socket to open.
 // Returns how many WebSockets the renderer opened meanwhile and whether it came back connected,
 // proving a real re-dial. With
-// `holdMs`, the new socket holds every inbound frame from the first one of the measured turn that
-// carries `holdFrom` (order kept): a delivery stall AFTER the model finished. A plain redial restores it.
+// `holdMs`, the new socket holds every inbound frame from the measured turn's own answer event that
+// carries `holdFrom` (holdGate; order kept): a delivery stall AFTER the model finished. A plain redial restores it.
 async function redial(cdp, { holdMs = 0, holdFrom = '' } = {}) {
   return cdp.eval(`(async () => {
     const Native = window.WebSocket
@@ -118,8 +155,14 @@ async function redial(cdp, { holdMs = 0, holdFrom = '' } = {}) {
     let opened = 0
     const withHold = ws => {
       let held = false
+      const gate = (${holdGate.toString()})(holdFrom)
+      const seen = new WeakSet()
       const wrap = handler => function (event) {
-        held = held || (window.__FIRST_PROGRESS__?.armed === true && typeof event.data === 'string' && event.data.includes(holdFrom))
+        // one gate step per frame, however many handlers see it
+        if (!held && !seen.has(event) && window.__FIRST_PROGRESS__?.armed === true && typeof event.data === 'string') {
+          seen.add(event)
+          held = gate(event.data)
+        }
         if (held) setTimeout(() => handler.call(this, event), holdMs)
         else handler.call(this, event)
       }
