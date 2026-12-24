@@ -57,7 +57,7 @@ class ProviderPrefetch:
         def _run() -> None:
             try:
                 result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
-            except Exception as exc:  # pragma: no cover - re-raised by caller
+            except Exception as exc:  # health: allow BLE001 -- plugin boundary: any provider error goes to the caller thread, which re-raises it
                 result_box["error"] = exc
             finally:
                 self.gate.leave(key, thread, ok="error" not in result_box)
