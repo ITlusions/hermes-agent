@@ -18,7 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, Replay, run_fixtures, timeline
+from tests.e2e.core.delivery._fake_platform import wait_until
+from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, Replay, ReplayBench, run_fixtures, timeline
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX process-group gateway harness
 
@@ -68,3 +69,31 @@ def test_delivery_stall_keeps_its_sign_beside_the_floored_value(tmp_path, final_
     llm = SimpleNamespace(requests=[{"replay_token": "tok", "done_t": t0 + 2}])
     t = timeline(gw, llm, replay, fixture="pure", platform="fk", chat_id="c", message_id="in1")
     assert (t.generation_ms, t.delivery_stall_ms, t.delivery_stall_raw_ms) == (2000, stall, raw), t
+
+
+REVIEW_PROMPT = "Review the conversation above"
+
+
+def _last_user(body: dict) -> str:
+    users = [m for m in body.get("messages", []) if m.get("role") == "user"]
+    content = users[-1].get("content") if users else ""
+    return content if isinstance(content, str) else str(content)
+
+
+def test_a_background_review_fork_in_the_same_session_never_moves_the_turns_timing(tmp_path):
+    # The memory review runs after every turn here: an auxiliary agent with the turn's session id
+    # whose request carries the whole conversation, the user's [in:<token>] message included. Only
+    # the turn's own answer may supply its generation time; the review's later completion must not.
+    with ReplayBench(tmp_path, extra_config="memory:\n  nudge_interval: 1\n") as bench:
+        first = bench.turn("review", "fk_ne", "c-review")
+        forks = wait_until(lambda: [r for r in list(bench.llm.requests)
+                                    if r["body"] and REVIEW_PROMPT in _last_user(r["body"])],
+                           "the background review's model request", proc=bench.gw.proc, log=bench.gw.log)
+        token = bench.turns["review"][0].token
+        assert any(f"[in:{token}]" in json.dumps(r["body"]) for r in forks), "review never saw the turn"
+        wait_until(lambda: all("response" in r for r in forks), "review request answered")
+        again = bench.retime("review")
+    answers = [r for r in bench.llm.requests if r.get("replay_token") == token and "done_t" in r]
+    assert [r.get("replay_token") for r in forks] == [None] * len(forks)
+    assert len(answers) == 1, [r["body"]["messages"][-1].get("role") for r in answers]
+    assert again == first, (first, again)

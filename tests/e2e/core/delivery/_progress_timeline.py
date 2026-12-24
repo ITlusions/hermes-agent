@@ -138,17 +138,19 @@ def timeline(gw: GatewayProcess, llm: FakeLLMServer, replay: Replay, *, fixture:
 class ReplayBench:
     """One real gateway + fake model serving every fixture in sequence."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, extra_config: str = "") -> None:
         self.director = ReplayDirector()
         self.llm = FakeLLMServer(self.director)
         self.root = root
+        self.extra_config = extra_config
         self.gw: Optional[GatewayProcess] = None
         self._n = 0
+        self.turns: dict[str, tuple[Replay, str, str, str]] = {}  # fixture -> (replay, platform, chat, message id)
 
     def __enter__(self) -> ReplayBench:
         self.llm.start()
         self.gw = GatewayProcess(self.root, platforms=PLATFORMS, llm_base_url=self.llm.base_url,
-                                 extra_config=EXTRA_CONFIG)
+                                 extra_config=EXTRA_CONFIG + self.extra_config)
         cfg = self.gw.hermes_home / "config.yaml"
         cfg.write_text(cfg.read_text().replace(
             "agent:\n", f"agent:\n  gateway_notify_interval: {HEARTBEAT_SECONDS}\n", 1))
@@ -175,7 +177,15 @@ class ReplayBench:
         wait_until(lambda: any(replay.answer in m.text for m in gw.platform_view().visible(platform, chat_id)),
                    f"final answer of {fixture}", proc=gw.proc, log=gw.log)
         gw.wait_idle([chat_id], f"{fixture} idle")
+        self.turns[fixture] = (replay, platform, chat_id, message_id)
         return timeline(gw, self.llm, replay, fixture=fixture, platform=platform, chat_id=chat_id,
+                        message_id=message_id)
+
+    def retime(self, fixture: str) -> ProgressTimeline:
+        """The fixture's timeline rebuilt from the journals as they are now (after later work)."""
+        assert self.gw is not None
+        replay, platform, chat_id, message_id = self.turns[fixture]
+        return timeline(self.gw, self.llm, replay, fixture=fixture, platform=platform, chat_id=chat_id,
                         message_id=message_id)
 
     def reconnect(self, platform: str) -> None:
