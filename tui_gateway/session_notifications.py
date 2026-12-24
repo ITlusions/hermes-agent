@@ -11,6 +11,9 @@ from .method_ctx import bind_module
 
 # Supplied by server.py when bind_module installs these functions.
 _session_profile_runtime_scope: Any
+_workdir_owner_db: Any
+_WORKDIR_DB_OPEN_FAILED: Any
+_db_error: Any
 logger: Any
 
 
@@ -41,24 +44,29 @@ def _notif_live_session_matches(keys, exclude: dict | None = None) -> bool:
 
 
 def _notif_live_profile_sibling(session: dict) -> bool:
-    """Another non-finalized live session on ``session``'s profile store, the only place its continuation can live."""
+    """Another non-finalized live session on ``session``'s profile store, the only place its continuation can live.
+    Defaults True if the registry cannot be read so callers fail closed rather than skipping the lineage check."""
     home = str(session.get("profile_home") or "")
     return _notif_locked_sessions(
         lambda ss: any(s is not session and not s.get("_finalized") and str(s.get("profile_home") or "") == home
                        for s in ss.values()),
-        False)
+        True)
 
 
 def _notif_resolve_event_key(evt_key: str, session: dict, current_keys: set) -> str | None:
     """Resolve a compression-rotated session key to its continuation tip (or itself). Looked up in
     ``session``'s own store: a named-profile session's lineage lives in ``profiles/<x>/state.db``,
-    where the launch handle cannot see it. An unreadable store is unknown lineage, not "no continuation":
-    None when ``evt_key`` is this session's own key and a live sibling could be its tip (a stale parent
-    tab must not take the tip's event); the sole live tab on its profile still claims its own key."""
+    where the launch handle cannot see it. An unreadable store (open failure or query failure) is unknown
+    lineage, not "no continuation": None when ``evt_key`` is this session's own key and a live sibling
+    could be its tip (a stale parent tab must not take the tip's event); an intentional no-store context
+    (``_db_error is None``) and the sole live tab on its profile still claim their own key."""
     if evt_key in current_keys and not _notif_live_profile_sibling(session):
         return evt_key
     try:
-        with _session_db(session) as db, _persistence_for(db) as persistence:
+        with _workdir_owner_db(session, "failed to open profile db for notification lineage") as db, \
+                _persistence_for(db) as persistence:
+            if db is _WORKDIR_DB_OPEN_FAILED or (persistence is None and _db_error is not None):
+                return None if evt_key in current_keys else evt_key
             return (persistence.lineage.resolve_resume_target(evt_key) if persistence is not None else evt_key) or evt_key
     except Exception:  # every poller retries each pass: debug, or a locked store floods the log
         logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)

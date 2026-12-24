@@ -353,3 +353,73 @@ def test_sole_live_tab_still_claims_its_own_key_while_lineage_is_unreadable(noti
     assert [e["delegation_id"] for e, _text in _route(registry, "uiSole", sole, dict(evt))] == ["d2"]
     assert status_rows == [("status.update", "uiSole")]
     assert registry.completion_queue.empty()
+
+
+def test_profile_db_open_failure_never_hands_the_tips_result_to_the_stale_parent_tab(
+        notif_poller_env, tmp_path, monkeypatch):
+    """A real profile-DB OPEN failure (``_WORKDIR_DB_OPEN_FAILED``) must fail closed just like a resolve-time
+    SQLite error: ``_session_db`` turns open failures into ``None``, which previously made ``_notif_resolve_event_key``
+    treat an unreadable profile store as 'no continuation' and hand the tip's event to the stale parent tab."""
+    import sqlite3
+    import persistence_assembly
+
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    stale_parent, tip = _live_tab(home, "parent"), _live_tab(home, "child")
+    with server._sessions_lock:
+        server._sessions.update({"uiParent": stale_parent, "uiTip": tip})
+    evt = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_open_fail", "results": []}
+
+    real_open = persistence_assembly.open_persistence
+    open_fails = [0]
+    failing = [True]
+
+    def _flaky_open(*args, **kwargs):
+        if failing[0]:
+            open_fails[0] += 1
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence", _flaky_open)
+
+    assert _route(registry, "uiParent", stale_parent, dict(evt)) == []
+    assert server._session_owns_notification_event("uiParent", stale_parent, evt) is False
+    assert open_fails[0] >= 1  # the profile DB open really failed
+    assert registry.completion_queue.qsize() == 1
+    assert status_rows == []
+
+    # Recovery: once the profile DB opens again, the live tip claims and delivers once.
+    failing[0] = False
+    requeued = registry.completion_queue.get_nowait()
+    assert server._notification_event_belongs_elsewhere("uiParent", stale_parent, requeued) is True
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, requeued)] == ["d_open_fail"]
+    assert status_rows == [("status.update", "uiTip")]
+    assert registry.completion_queue.empty()
+
+
+def test_intentional_no_store_delivers_and_registry_error_fails_closed(notif_poller_env, tmp_path, monkeypatch):
+    """Intentional no-store contexts (``_db_error is None``) still deliver without stalling; a registry read
+    error in ``_notif_live_profile_sibling`` fails closed so a stale tab cannot skip the store check."""
+    import sqlite3
+    import persistence_assembly
+
+    registry, _status_rows = notif_poller_env
+    t1 = {"session_key": "parent", "agent": None, "history_lock": _live_tab(tmp_path, "parent")["history_lock"], "running": False}
+    t2 = {"session_key": "other", "agent": None, "history_lock": _live_tab(tmp_path, "other")["history_lock"], "running": False}
+    with server._sessions_lock:
+        server._sessions.update({"ui1": t1, "ui2": t2})
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    monkeypatch.setattr(server, "_db_error", None)
+    evt = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_nostore", "results": []}
+    assert server._session_owns_notification_event("ui1", t1, evt) is True
+    assert [e["delegation_id"] for e, _text in _route(registry, "ui1", t1, dict(evt))] == ["d_nostore"]
+
+    # 2. Registry error in _notif_live_profile_sibling while profile DB open fails -> fail closed:
+    home = _compressed_profile(tmp_path)
+    stale_parent = _live_tab(home, "parent")
+    monkeypatch.setattr(server, "_notif_locked_sessions", lambda _fn, default: default)
+    monkeypatch.setattr(persistence_assembly, "open_persistence",
+                        lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("unable to open")))
+    evt_reg = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_regerr", "results": []}
+    assert server._notif_live_profile_sibling(stale_parent) is True
+    assert server._session_owns_notification_event("uiParent", stale_parent, evt_reg) is False
