@@ -13,6 +13,7 @@ from .method_ctx import bind_module
 # Supplied by server.py when bind_module installs these functions.
 _session_profile_runtime_scope: Any
 _workdir_owner_db: Any
+_persistence_for: Any
 _WORKDIR_DB_OPEN_FAILED: Any
 _db_error: Any
 logger: Any
@@ -57,24 +58,79 @@ def _notif_profile_home_key(session: dict) -> str:
     return hermes_home_key(home)
 
 
-def _notif_live_profile_sibling(session: dict) -> bool:
-    """Another non-finalized live session on ``session``'s profile store, the only place its continuation can live.
-    Compares resolved profile home keys (so symlinked profile names match the same store) and defaults True if the
-    registry cannot be read so callers fail closed rather than skipping the lineage check."""
+def _notif_profile_siblings(sessions: dict, session: dict) -> list:
+    """The other non-finalized live sessions on ``session``'s profile store (caller holds ``_sessions_lock``), the
+    only place its continuation can live. Compares resolved profile home keys, so symlinked profile names match."""
     home = _notif_profile_home_key(session)
-    return _notif_locked_sessions(
-        lambda ss: any(s is not session and not s.get("_finalized") and _notif_profile_home_key(s) == home
-                       for s in ss.values()),
-        True)
+    return [s for s in sessions.values()
+            if s is not session and not s.get("_finalized") and _notif_profile_home_key(s) == home]
+
+
+def _notif_live_profile_sibling(session: dict) -> bool:
+    """Whether ``session`` has a live sibling on its profile store; True if the registry cannot be read so callers
+    fail closed rather than skipping the lineage check."""
+    return _notif_locked_sessions(lambda ss: bool(_notif_profile_siblings(ss, session)), True)
+
+
+def _notif_verified_root(session: dict) -> str | None:
+    """The conversation root last read for ``session``'s CURRENT key; None when unread (a rotation or resume changes
+    the key, which retires the old record)."""
+    key, record = str(session.get("session_key") or ""), session.get("_notif_lineage_root")
+    return record[1] if key and record and record[0] == key else None
+
+
+def _notif_record_roots(persistence, session: dict) -> None:
+    """Record ``(session_key, conversation_root)`` on ``session`` and each live sibling on its profile that lacks one
+    for its current key, from the store that just answered a lineage read. ``conversation_root`` climbs every parent
+    edge, a superset of the edges ``resolve_resume_target`` walks forward, so two distinct roots prove neither tab
+    can be the other's continuation. A failed root read leaves that root unverified (fail closed); it never
+    discards the tip the caller already resolved."""
+    for target in [session, *_notif_locked_sessions(lambda ss: _notif_profile_siblings(ss, session), [])]:
+        key = str(target.get("session_key") or "")
+        if not key or _notif_verified_root(target) is not None:
+            continue
+        try:
+            target["_notif_lineage_root"] = (key, str(persistence.lineage.conversation_root(key)))
+        except Exception:  # health: allow BLE001 -- the root stays unverified, so routing defers instead
+            logger.debug("notification lineage root read for %s failed", key, exc_info=True)
+            return
+
+
+def _notif_verified_unrelated(session: dict) -> bool:
+    """Whether ``session`` and EVERY live sibling on its profile have verified roots for their current keys and
+    none shares ``session``'s: no sibling can then be the continuation of ``session``'s own key, so it may keep
+    delivering that key while the store is unreadable. Any unread root, or an unreadable registry, is False."""
+    own = _notif_verified_root(session)
+    return own is not None and _notif_locked_sessions(
+        lambda ss: all(_notif_verified_root(s) not in (None, own) for s in _notif_profile_siblings(ss, session)),
+        False)
+
+
+def _notif_read_lineage(evt_key: str, session: dict) -> str | None:
+    """``evt_key``'s continuation tip in ``session``'s own store; None when that store cannot be opened or read.
+    An intentional no-store context (``_db_error is None``) is no lineage, so ``evt_key`` itself."""
+    try:
+        with _workdir_owner_db(session, "failed to open profile db for notification lineage") as db, \
+                _persistence_for(db) as persistence:
+            if db is _WORKDIR_DB_OPEN_FAILED or (persistence is None and _db_error is not None):
+                return None
+            if persistence is None:
+                return evt_key
+            resolved = persistence.lineage.resolve_resume_target(evt_key, strict=True) or evt_key
+            _notif_record_roots(persistence, session)
+            return resolved
+    except Exception:  # every poller retries each pass: debug, or a locked store floods the log
+        logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)
+        return None
 
 
 def _notif_resolve_event_key(evt_key: str, session: dict, current_keys: set) -> str | None:
     """Resolve a compression-rotated session key to its continuation tip (or itself). Looked up in
     ``session``'s own store: a named-profile session's lineage lives in ``profiles/<x>/state.db``,
-    where the launch handle cannot see it. An unreadable store (open failure or query failure) is unknown
-    lineage, not "no continuation": None when ``evt_key`` is this session's own key and a live sibling
-    could be its tip (a stale parent tab must not take the tip's event); an intentional no-store context
-    (``_db_error is None``) and the sole live tab on its profile still claim their own key."""
+    where the launch handle cannot see it. None is unknown lineage (the store could not be opened or read),
+    never "no continuation": whichever tab dequeued the event, the live tip may be this tab or a sibling, so
+    routing requeues until the store reads. Two cases still claim their own key without a read: the sole live
+    tab on its profile, and a tab whose verified root no live sibling shares (``_notif_verified_unrelated``)."""
     cache = _NOTIF_LINEAGE_CACHE.get()
     cache_key = (id(session), evt_key)
     if cache is not None and cache_key in cache:
@@ -82,18 +138,9 @@ def _notif_resolve_event_key(evt_key: str, session: dict, current_keys: set) -> 
     if evt_key in current_keys and not _notif_live_profile_sibling(session):
         result: str | None = evt_key
     else:
-        try:
-            with _workdir_owner_db(session, "failed to open profile db for notification lineage") as db, \
-                    _persistence_for(db) as persistence:
-                if db is _WORKDIR_DB_OPEN_FAILED or (persistence is None and _db_error is not None):
-                    result = None if evt_key in current_keys else evt_key
-                elif persistence is None:
-                    result = evt_key
-                else:
-                    result = persistence.lineage.resolve_resume_target(evt_key, strict=True) or evt_key
-        except Exception:  # every poller retries each pass: debug, or a locked store floods the log
-            logger.debug("notification lineage lookup for %s failed", evt_key, exc_info=True)
-            result = None if evt_key in current_keys else evt_key
+        result = _notif_read_lineage(evt_key, session)
+        if result is None and evt_key in current_keys and _notif_verified_unrelated(session):
+            result = evt_key
     if cache is not None:
         cache[cache_key] = result
     return result
@@ -133,22 +180,24 @@ def _notification_event_belongs_elsewhere(sid: str, session: dict, evt: dict) ->
 
 
 def _notif_other_profile_session_owns(sid: str, session: dict, evt: dict) -> bool:
-    """True when a live session on ANOTHER profile store provably owns ``evt`` (its compression lineage
-    resolves there). Every poller drains one process-wide queue, but lineage is looked up in the
-    dequeuer's own store; without this, profile B dequeuing an event keyed on profile A's compressed
-    parent found no owner anywhere and dropped it for good. Snapshot under the lock, resolve outside it."""
+    """True when a live session on ANOTHER profile store owns ``evt`` (its compression lineage resolves there) or
+    cannot read its store to say (unknown lineage must not let this poller park or drop the event). Every poller
+    drains one process-wide queue, but lineage is looked up in the dequeuer's own store; without this, profile B
+    dequeuing an event keyed on profile A's compressed parent found no owner anywhere and dropped it for good.
+    Snapshot under the lock, resolve outside it."""
     own_home = str(session.get("profile_home") or "")
     candidates = _notif_locked_sessions(
         lambda ss: [(other_sid, other) for other_sid, other in ss.items()
                     if other is not session and not other.get("_finalized")
                     and str(other.get("profile_home") or "") != own_home],
         [])
-    return any(_session_owns_notification_event(other_sid, other, evt) for other_sid, other in candidates)
+    return any(_notif_ownership(other_sid, other, evt) is not False for other_sid, other in candidates)
 
 
-def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool:
-    """True iff *this* session PROVABLY owns ``evt`` (UI origin is this live session, or ``session_key`` raw/compression-
-    resolved matches) — the fail-closed gate for addressed notifications, without the orphan-adoption fallback."""
+def _notif_ownership(sid: str, session: dict, evt: dict) -> bool | None:
+    """Whether *this* session owns ``evt``: True provably (UI origin is this live session, or the compression-resolved
+    key is one of its keys, or the raw key is its own and no live session holds the continuation), False provably
+    not, None when its lineage is unreadable. A stale parent tab never owns its raw key while the live tip does."""
     if session.get("_finalized"):
         return False
     # A completion replayed at process start has no in-process owner. A matching
@@ -163,11 +212,21 @@ def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool
     if str(evt.get("origin_ui_session_id") or "") == str(sid or ""):
         return True
     evt_key = str(evt.get("session_key") or "")
-    current_keys = _notif_current_keys(sid, session)
     if not evt_key:
         return False
+    current_keys = _notif_current_keys(sid, session)
     resolved_key = _notif_resolve_event_key(evt_key, session, current_keys)
-    return resolved_key is not None and (evt_key in current_keys or resolved_key in current_keys)
+    if resolved_key is None:
+        return None
+    if resolved_key in current_keys:
+        return True
+    return evt_key in current_keys and not _notif_live_session_matches({resolved_key})
+
+
+def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool:
+    """True iff *this* session PROVABLY owns ``evt`` (``_notif_ownership``; unknown lineage is not ownership) — the
+    fail-closed gate for addressed notifications, without the orphan-adoption fallback."""
+    return _notif_ownership(sid, session, evt) is True
 
 
 def _notification_event_requires_owner(evt: dict) -> bool:
@@ -1005,11 +1064,10 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
             ready = take_ready(queue, 0 if parked else 0.5)
             if not parked and not ready:
                 continue
-            if parked:
-                _notif_handle_ready(sid, session, parked, emitted, process_registry,
-                                    format_process_notification, None, owned=True)
-            if ready:
-                handle(ready, None)
+            # One routing pass for both: a parked event is re-checked like any other (its owner may have changed
+            # since the claim), a raise hands back everything after it including ``ready``, and one owner's parked
+            # and ready results share a turn.
+            handle(parked + ready, None)
         except Exception as exc:
             # This thread is the session's only path to notifications, /loop, /heartbeat and its
             # bot mailbox; one bad event must not end all four.

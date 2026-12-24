@@ -241,9 +241,10 @@ def test_foreign_profile_poller_requeues_event_owned_through_another_profiles_li
 
 
 class _FlakyLineageStore:
-    """Fails the real lineage SQL read (``database is locked``) while ``failing``; counts the failures it raised."""
+    """Fails the real lineage SQL read (``database is locked``) while ``failing``; counts the failures it raised.
+    ``only_home`` limits the failure to that profile's store (the other stores keep reading)."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, only_home=None):
         import sqlite3
         from persistence.sqlite.conversation import lineage
 
@@ -251,7 +252,7 @@ class _FlakyLineageStore:
         self.failing, self.failures = False, 0
 
         def _resolve(holder, session_id, *, strict=False):
-            if self.failing:
+            if self.failing and (only_home is None or holder.db_path.parent.resolve() == only_home.resolve()):
                 self.failures += 1
                 raise sqlite3.OperationalError("database is locked")
             return real(holder, session_id, strict=strict)
@@ -478,3 +479,192 @@ def test_real_sqlite_exclusive_lock_and_symlinked_sibling_and_single_read(notif_
     evt2 = {"type": "async_delegation", "session_key": "parent", "delegation_id": "d_once", "results": []}
     assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, evt2)] == ["d_once"]
     assert calls[0] == 1
+
+
+def _delegation(delegation_id, key):
+    return {"type": "async_delegation", "session_key": key, "delegation_id": delegation_id, "results": []}
+
+
+@pytest.fixture()
+def poller_pass(notif_poller_env, monkeypatch):
+    """Drive the REAL ``_notification_poller_scoped_loop`` for one pass (then its shutdown drain) on a fake
+    completion queue, isolating the park; returns ``(run, queue, turns, offers)``. ``turns`` records each agent
+    turn the pass dispatched as ``(sid, [delegation ids])``; ``offers`` the offers handed back to the ledger."""
+    import collections
+    import queue as queue_mod
+    import threading
+    from types import SimpleNamespace
+    from agent.completion_notices import awaiting
+    from tui_gateway import notification_park
+
+    registry = SimpleNamespace(completion_queue=queue_mod.Queue(), is_completion_consumed=lambda _sid: False,
+                               restore_completions=lambda: 0)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+    monkeypatch.setattr(notification_park, "_parked", [])
+    monkeypatch.setattr("agent.subagents.background._held_copies", collections.Counter())
+    monkeypatch.setattr("agent.subagents.background.maybe_sweep_orphaned_completions", lambda q: 0)
+    for name in ("_maybe_fire_tui_loop_tick", "_maybe_fire_tui_heartbeat_tick", "_notif_poll_kanban"):
+        monkeypatch.setattr(server, name, lambda *a, **k: None)
+    offers, turns = [], []
+    monkeypatch.setattr("agent.subagents.background.return_completion_offer", offers.append)
+    monkeypatch.setattr(server, "_notif_dispatch_completions", lambda sid, _s, notes, _r, _d: notes and turns.append(
+        (sid, [evt["delegation_id"] for evt, _text in notes])))
+
+    def run(sid, session, fmt=lambda _evt: "result"):
+        stop = threading.Event()
+        real_release = awaiting.release
+
+        def _release_then_stop(events):
+            real_release(events)
+            stop.set()
+        monkeypatch.setattr(awaiting, "release", _release_then_stop)
+        monkeypatch.setattr("agent.completion_notices.rendering.format_process_notification", fmt)
+        server._notification_poller_scoped_loop(stop, sid, session)
+    return run, registry.completion_queue, turns, offers
+
+
+def test_parked_result_on_a_healthy_store_never_reaches_the_stale_parent_tab(poller_pass, tmp_path):
+    """Blocker 1: a result parked while no owner was live, keyed on a compressed parent. With the store readable
+    and the live tip open, the stale parent tab's raw key must not claim it (the park claim and the post-turn /
+    queued-prompt drains share ``_session_owns_notification_event``), nor its poller deliver it; the tip's does,
+    once."""
+    from tui_gateway import notification_park
+
+    run, queue, turns, _offers = poller_pass
+    home = _compressed_profile(tmp_path)
+    stale_parent, tip = _live_tab(home, "parent"), _live_tab(home, "child")
+    evt = _delegation("d_parked", "parent")
+    assert notification_park.park(evt) is True
+    with server._sessions_lock:
+        server._sessions.update({"uiParent": stale_parent, "uiTip": tip})
+
+    assert server._session_owns_notification_event("uiParent", stale_parent, evt) is False
+    run("uiParent", stale_parent)
+    assert turns == [] and notification_park.parked() == [evt] and queue.empty()
+
+    run("uiTip", tip)
+    assert turns == [("uiTip", ["d_parked"])]
+    assert notification_park.parked() == [] and queue.empty()
+
+
+def test_parked_routing_error_hands_back_the_ready_results(poller_pass, tmp_path):
+    """Blocker 2(a): the parked claim and the ready snapshot are one routing pass. Routing the parked event raises:
+    the already-dequeued ready result goes back to the queue (and is delivered by the drain), it is not lost; the
+    raiser's offer returns to the ledger."""
+    from tui_gateway import notification_park
+
+    run, queue, turns, offers = poller_pass
+    owner = _live_tab(tmp_path, "owner")
+    with server._sessions_lock:
+        server._sessions.update({"uiOwner": owner})
+    bad, ready = _delegation("p_bad", "owner"), _delegation("r_ready", "owner")
+    assert notification_park.park(bad) is True
+    queue.put(ready)
+
+    def _fmt(evt):
+        if evt["delegation_id"] == "p_bad":
+            raise RuntimeError("unformattable")
+        return "result"
+    run("uiOwner", owner, fmt=_fmt)
+    assert [o["delegation_id"] for o in offers] == ["p_bad"]
+    assert turns == [("uiOwner", ["r_ready"])]  # handed back, then delivered by the shutdown drain
+    assert queue.empty()
+
+
+def test_parked_and_ready_results_for_one_owner_share_one_turn(poller_pass, tmp_path):
+    """Blocker 2(b): healthy parked + ready results for one owner are ONE agent turn, not two."""
+    from tui_gateway import notification_park
+
+    run, queue, turns, _offers = poller_pass
+    owner = _live_tab(tmp_path, "owner")
+    with server._sessions_lock:
+        server._sessions.update({"uiOwner": owner})
+    assert notification_park.park(_delegation("p_ok", "owner")) is True
+    queue.put(_delegation("r_ok", "owner"))
+    run("uiOwner", owner)
+    assert turns == [("uiOwner", ["p_ok", "r_ok"])]
+
+
+@pytest.mark.parametrize("dequeuer", ["tip", "foreign_profile"])
+def test_failed_lineage_read_requeues_the_tips_result_instead_of_parking_or_dropping_it(
+        notif_poller_env, tmp_path, monkeypatch, dequeuer):
+    """Blocker 3: the stale parent tab is closed; the live tip (or a tab on another profile, whose own store reads
+    fine) dequeues the parent-keyed result while the tip's store cannot be read, with the park full. Unknown
+    lineage is not "unowned": the result goes back to the queue (not parked, not dropped, offer untouched) and the
+    tip delivers it once the store reads again."""
+    from tui_gateway import notification_park
+
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    other_home = tmp_path / "profiles" / "other"
+    other_home.mkdir()
+    with open_persistence(profile_scope(home=other_home)) as db:
+        db.sessions.create(NewSession(session_id="foreign", source="tui", model="m"))
+    tip, foreign = _live_tab(home, "child"), _live_tab(other_home, "foreign")
+    tabs = {"uiTip": tip} if dequeuer == "tip" else {"uiTip": tip, "uiForeign": foreign}
+    with server._sessions_lock:
+        server._sessions.update(tabs)
+    monkeypatch.setattr(notification_park, "_parked", [])
+    monkeypatch.setattr(notification_park, "MAX_PARKED", 0)  # full: an unowned result would be dropped
+    offers = []
+    monkeypatch.setattr("agent.subagents.background.return_completion_offer", offers.append)
+    store = _FlakyLineageStore(monkeypatch, only_home=home)
+    evt = _delegation("d_tip", "parent")
+    sid, session = ("uiTip", tip) if dequeuer == "tip" else ("uiForeign", foreign)
+
+    store.failing = True
+    assert _route(registry, sid, session, dict(evt)) == []
+    assert store.failures >= 1
+    assert registry.completion_queue.qsize() == 1 and offers == [] and notification_park.parked() == []
+    assert server._session_owns_notification_event("uiTip", tip, evt) is False  # unknown lineage is not ownership
+
+    store.failing = False
+    requeued = registry.completion_queue.get_nowait()
+    assert [e["delegation_id"] for e, _text in _route(registry, "uiTip", tip, requeued)] == ["d_tip"]
+    assert status_rows == [("status.update", "uiTip")]
+    assert registry.completion_queue.empty()
+
+
+def test_unrelated_chats_keep_delivering_during_a_read_failure_only_on_verified_distinct_roots(
+        notif_poller_env, tmp_path, monkeypatch):
+    """Blocker 4: two unrelated chats share a profile. Once a healthy read verified both roots, the exact-key
+    owner keeps delivering while the store cannot be read. A live sibling with an unverified root (a new tab), or
+    one sharing the root (the stale parent of a live tip), still defers."""
+    registry, status_rows = notif_poller_env
+    home = _compressed_profile(tmp_path)
+    with open_persistence(profile_scope(home=home)) as db:
+        db.sessions.create(NewSession(session_id="other", source="tui", model="m"))
+    unrelated, tip = _live_tab(home, "other"), _live_tab(home, "child")
+    with server._sessions_lock:
+        server._sessions.update({"uiOther": unrelated, "uiTip": tip})
+    store = _FlakyLineageStore(monkeypatch, only_home=home)
+    # A healthy routing pass reads the store (two tabs: no sole-tab shortcut) and verifies both roots.
+    assert [e["delegation_id"] for e, _t in _route(registry, "uiOther", unrelated, _delegation("d0", "other"))] \
+        == ["d0"]
+
+    store.failing = True
+    assert [e["delegation_id"] for e, _t in _route(registry, "uiOther", unrelated, _delegation("d1", "other"))] \
+        == ["d1"]
+    assert store.failures >= 1 and registry.completion_queue.empty()
+
+    fresh = _live_tab(home, "fresh")  # opened during the outage: its root was never read
+    with server._sessions_lock:
+        server._sessions["uiFresh"] = fresh
+    assert _route(registry, "uiOther", unrelated, _delegation("d2", "other")) == []
+    assert registry.completion_queue.qsize() == 1
+    with server._sessions_lock:
+        del server._sessions["uiFresh"]
+    registry.completion_queue.get_nowait()
+
+    store.failing = False
+    stale_parent = _live_tab(home, "parent")  # the tip's compressed parent: one root
+    with server._sessions_lock:
+        server._sessions["uiParent"] = stale_parent
+    assert [e["delegation_id"] for e, _t in _route(registry, "uiOther", unrelated, _delegation("d3", "other"))] \
+        == ["d3"]  # healthy read: verifies the new tab's root too
+    store.failing = True
+    assert _route(registry, "uiParent", stale_parent, _delegation("d4", "parent")) == []
+    assert registry.completion_queue.qsize() == 1
+    assert [e["delegation_id"] for e, _t in _route(registry, "uiOther", unrelated, _delegation("d5", "other"))] \
+        == ["d5"]
+    assert status_rows == [("status.update", "uiOther")] * 4
