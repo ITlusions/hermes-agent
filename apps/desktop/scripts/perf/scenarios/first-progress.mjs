@@ -98,8 +98,8 @@ export async function newChat(cdp) {
 }
 
 // Which inbound frame starts the stalled fixture's hold: only the measured turn's own answer.
-// The measured session is bound from the app's own outbound frame that carries this turn's
-// `[turn:<id>]` tag (prompt.submit names its session_id), never from whichever event arrives first:
+// The measured session is bound from the app's own prompt.submit request whose params.text carries
+// this turn's `[turn:<id>]` tag (its params.session_id), never from whichever event arrives first:
 // a global sessions.changed (session_id "") or another session's event can precede the turn's frames.
 // The trigger is the configured answer text, accumulated over that session's answer events
 // (message.delta / message.complete), so it is independent of the evidence markers and of a split
@@ -117,31 +117,16 @@ export function holdGate(answer, turnTag) {
     }
   }
 
-  const sessionOf = (node, depth) => {
-    if (!node || typeof node !== 'object' || depth > 6) {
-      return null
-    }
-
-    if (typeof node.session_id === 'string' && node.session_id && typeof node.text === 'string' && node.text.includes(turnTag)) {
-      return node.session_id
-    }
-
-    for (const value of Object.values(node)) {
-      const found = sessionOf(value, depth + 1)
-
-      if (found) {
-        return found
-      }
-    }
-
-    return null
-  }
-
   return {
     state,
+    // The app's request for this turn: {"method": "prompt.submit", "params": {"session_id", "text", ...}}.
+    // Other requests also carry the text (prompt.history.add sends it before the submit) and are ignored.
     sent(data) {
-      if (state.session === null && typeof data === 'string' && data.includes(turnTag)) {
-        state.session = sessionOf(parse(data), 0)
+      const frame = state.session === null && typeof data === 'string' && data.includes(turnTag) ? parse(data) : null
+      const params = frame && frame.method === 'prompt.submit' ? frame.params : null
+
+      if (params && typeof params.session_id === 'string' && params.session_id && typeof params.text === 'string' && params.text.includes(turnTag)) {
+        state.session = params.session_id
       }
     },
     received(data) {

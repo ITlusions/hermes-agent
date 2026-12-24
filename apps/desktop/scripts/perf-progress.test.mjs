@@ -308,6 +308,27 @@ describe('stalled fixture hold trigger', () => {
     expect(run(gate, own).indexOf(true)).toBe(3)
   })
 
+  // Shapes recorded on the real wire (finish/p11/out-c10-wire/wire11.json): the app sends
+  // prompt.history.add with the same text just before prompt.submit.
+  const historyAdd = JSON.stringify({ jsonrpc: '2.0', id: 62, method: 'prompt.history.add', params: { profile: 'default', text: `${TAG} time a tool-first turn` } })
+  const realSubmit = JSON.stringify({ jsonrpc: '2.0', id: 66, method: 'prompt.submit',
+    params: { session_id: 'S', text: `${TAG} time a tool-first turn [replay:tool-first]`, submission_id: 'd5a8', profile: 'default', clarify_batch: true, surface: 'desktop' } })
+
+  it.each([
+    ['the real prompt.history.add', historyAdd],
+    ['another method naming a session and the tag directly', JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session.title', params: { session_id: 'D', text: TAG } })],
+    ['another method nesting a session and the tag', JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session.note', params: { meta: { session_id: 'D', text: TAG } } })],
+    ['a prompt.submit whose session and tag sit only in a nested object', JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'prompt.submit', params: { session_id: 'D', text: 'other turn', meta: { session_id: 'D2', text: TAG } } })]
+  ])('binds from the prompt.submit request only, ignoring a decoy sent before it: %s', (_, decoy) => {
+    const gate = holdGate(ANSWER, TAG)
+    gate.sent(decoy)
+    expect(gate.state.session).toBeNull()
+    gate.sent(realSubmit)
+
+    expect(gate.state.session).toBe('S')
+    expect(run(gate, own)).toEqual([false, false, false, true, true])
+  })
+
   it('never fires, and says so, when no outbound frame named this turn', () => {
     const gate = holdGate(ANSWER, TAG)
     gate.sent(submit('S', '[turn:another-run-1]'))
