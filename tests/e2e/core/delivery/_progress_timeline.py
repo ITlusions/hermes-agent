@@ -162,8 +162,9 @@ class ReplayBench:
             self.gw.stop()
         self.llm.stop()
 
-    def turn(self, fixture: str, platform: str, chat_id: str, *, sleep_s: float = 2.0,
-             fault: Optional[dict[str, Any]] = None) -> ProgressTimeline:
+    def send(self, fixture: str, platform: str, chat_id: str, *, sleep_s: float = 2.0,
+             fault: Optional[dict[str, Any]] = None) -> Replay:
+        """Arm a replay and inject its message without waiting for the answer."""
         gw = self.gw
         assert gw is not None
         self._n += 1
@@ -173,13 +174,26 @@ class ReplayBench:
         if fault:
             gw.fault(platform=platform, contains=f"ANSWER{self._n}", **fault)
         message_id = f"m-{token}"
-        gw.inject(platform, f"please check [in:{token}]", message_id, chat_id)
-        wait_until(lambda: any(replay.answer in m.text for m in gw.platform_view().visible(platform, chat_id)),
-                   f"final answer of {fixture}", proc=gw.proc, log=gw.log)
-        gw.wait_idle([chat_id], f"{fixture} idle")
         self.turns[fixture] = (replay, platform, chat_id, message_id)
-        return timeline(gw, self.llm, replay, fixture=fixture, platform=platform, chat_id=chat_id,
-                        message_id=message_id)
+        gw.inject(platform, f"please check [in:{token}]", message_id, chat_id)
+        return replay
+
+    def settle(self, *fixtures: str) -> list[ProgressTimeline]:
+        """Wait for every fixture's final answer and an idle chat; return their timelines."""
+        gw = self.gw
+        assert gw is not None
+        for fixture in fixtures:
+            replay, platform, chat_id, _ = self.turns[fixture]
+            wait_until(lambda: any(replay.answer in m.text for m in gw.platform_view().visible(platform, chat_id)),
+                       f"final answer of {fixture}", proc=gw.proc, log=gw.log)
+        gw.wait_idle(sorted({self.turns[f][2] for f in fixtures}), f"{', '.join(fixtures)} idle")
+        return [self.retime(f) for f in fixtures]
+
+    def turn(self, fixture: str, platform: str, chat_id: str, *, sleep_s: float = 2.0,
+             fault: Optional[dict[str, Any]] = None) -> ProgressTimeline:
+        self.send(fixture, platform, chat_id, sleep_s=sleep_s, fault=fault)
+        return self.settle(fixture)[0]
+
 
     def retime(self, fixture: str) -> ProgressTimeline:
         """The fixture's timeline rebuilt from the journals as they are now (after later work)."""

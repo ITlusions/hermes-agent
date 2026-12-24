@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.e2e.core.delivery._fake_platform import wait_until
+from tests.e2e.core.delivery._fake_platform import read_jsonl, wait_until
 from tests.e2e.core.delivery._progress_timeline import ProgressTimeline, Replay, ReplayBench, run_fixtures, timeline
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX process-group gateway harness
@@ -97,3 +97,26 @@ def test_a_background_review_fork_in_the_same_session_never_moves_the_turns_timi
     assert [r.get("replay_token") for r in forks] == [None] * len(forks)
     assert len(answers) == 1, [r["body"]["messages"][-1].get("role") for r in answers]
     assert again == first, (first, again)
+
+
+def test_a_follow_up_queued_behind_a_slow_turn_is_timed_from_its_own_receipt(tmp_path):
+    # Learned case queued-followup-total-loses-receipt: B arrives while A's 3 s tool still runs and
+    # waits behind it (busy_input_mode queue). B's clock starts when the platform received B, so its
+    # final answer includes the wait behind A; generation is B's own completion, never A's.
+    with ReplayBench(tmp_path, extra_config="  busy_input_mode: queue\n") as bench:
+        a = bench.send("slow-a", "fk_ne", "c-q", sleep_s=3)
+        wait_until(lambda: any(r.get("replay_token") is None and f"[in:{a.token}]" in json.dumps(r["body"])
+                               for r in list(bench.llm.requests)),
+                   "A's tool call requested", proc=bench.gw.proc, log=bench.gw.log)
+        bench.send("queued-b", "fk_ne", "c-q", sleep_s=0.2)
+        ta, tb = bench.settle("slow-a", "queued-b")
+        ops = bench.gw.ops()
+        t_in = {o["message_id"]: o["t"] for o in ops if o["op"] == "inbound"}
+        journal = [r for r in read_jsonl(bench.gw.spool / "platform.jsonl") if r["kind"] in ("post", "edit")]
+    a_final = min(r["t"] for r in journal if a.answer in r["text"])
+    waited_ms = round((a_final - t_in["m-r2"]) * 1000)
+    assert waited_ms > 1000, waited_ms  # B really waited behind A
+    print("OBSERVED " + json.dumps({"a": ta.__dict__, "b": tb.__dict__, "b_waited_behind_a_ms": waited_ms}))
+    assert tb.final_ms is not None and tb.final_ms >= waited_ms, (tb, waited_ms)
+    assert tb.generation_ms is not None and tb.generation_ms >= waited_ms, (tb, waited_ms)
+    assert tb.evidence_ms is not None and tb.evidence_ms >= waited_ms, (tb, waited_ms)
