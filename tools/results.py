@@ -45,7 +45,7 @@ from uuid import uuid4
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
-from hermes_constants import hermes_home_key
+from hermes_constants import get_hermes_home, hermes_home_key
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
@@ -423,7 +423,13 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
     The write is read back and compared byte-for-byte before the caller tells the model "Full
     output saved": a partially-flushed or corrupted file (quota, ENOSPC race) fails closed to the
     bounded inline truncation instead of referencing an archive that silently lost bytes.
+
+    The bytes are fsynced before the caller commits a stub that names this file: an archive the
+    store has not seen yet is the ONLY copy of that tool result, so a crash between the stub's
+    commit and the page cache reaching disk would leave a durable pointer to a file that lost its
+    data (issue #156164 item 4).
     """
+    # An unpaired surrogate has no UTF-8 form: store "?" for it rather than lose the whole result.
     data = content.encode("utf-8", errors="replace")
     created = False
     try:
@@ -434,6 +440,8 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
         with open(path, "xb" if exclusive else "wb") as fh:  # exclusive: never overwrite another original
             created = True
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         persisted_size = os.stat(path).st_size
         # Size first (cheap), then the bytes: the content is already in memory.
         exact = persisted_size == len(data) and path.read_bytes() == data
@@ -555,6 +563,44 @@ def _archive_stub_path(host_path: str) -> str | None:
         return to_agent_visible_cache_path(host_path)
     rel = Path(host_path).relative_to(get_hermes_home())
     return f"{PurePath(display_hermes_home()).as_posix()}/{rel.as_posix()}"
+
+
+def _content_named(filename: str, content: str) -> str:
+    """*filename* plus a digest of the content: call ids repeat, so the id alone does not identify a result."""
+    stem, ext = os.path.splitext(filename)
+    return f"{stem}_{hashlib.sha256(content.encode('utf-8', errors='replace')).hexdigest()[:16]}{ext}"
+
+
+def _names_its_content(path) -> bool:
+    """Whether the digest in an ordinary result's name matches its bytes (a 32-hex retry suffix may follow)."""
+    match = re.search(r"_([0-9a-f]{16})(?:_[0-9a-f]{32})?\.txt$", path.name)
+    return match is not None and hashlib.sha256(path.read_bytes()).hexdigest().startswith(match[1])
+
+
+def rehome_archive_path(path: str) -> str | None:
+    """The same archive by *file name* in THIS home, or ``None`` when *path* is no archive or the
+    file is not here either.
+
+    A stub writes the archive as a home-relative display path when the prune runs, so a session
+    resumed under another ``HERMES_HOME`` or profile names a path that never existed there while
+    the bytes sit untouched in the original home (issue #156164 item 5). Only the
+    ``cache/<spillover|pruned>/<name>`` segment is meaningful across homes: regenerate the host
+    path from this home's ``get_hermes_home()`` and accept it only when the file is really there,
+    so a genuinely expired archive still reports ``expired``.
+    """
+    if not isinstance(path, str):
+        return None
+    for subdir in _ARCHIVE_SUBDIRS:
+        match = re.search(rf"(?:^|[/\\]){re.escape(subdir)}[/\\]([A-Za-z0-9_.-]+)$", path.replace("\\", "/"))
+        if not match:
+            continue
+        candidate = get_hermes_home() / subdir / match[1]
+        try:
+            if candidate.is_file() and (subdir == PRUNED_SUBDIR or _names_its_content(candidate)):
+                return str(candidate)
+        except OSError:
+            return None
+    return None
 
 
 def write_pruned_original(content: str, session_id: str, tool_name: str, tool_call_id: str) -> tuple[str, str] | None:
@@ -1142,7 +1188,7 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     # and the preview carry the pageable text inside an MCP envelope (#90426).
     page = _pageable_text(content)
     persisted_content = page.content
-    filename = _safe_result_filename(tool_use_id)
+    filename = _content_named(_safe_result_filename(tool_use_id), persisted_content)
     preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
         page.preview_lead + persisted_content, max_chars=config.preview_size)
 
