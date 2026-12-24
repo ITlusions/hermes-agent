@@ -27,11 +27,11 @@
 // report-only: a busy tail far above the quiet tail is a finding to reproduce before any fix.
 // Nothing from the transcript leaves the page; checks are classified in-page.
 
-import { existsSync, readFileSync } from 'node:fs'
-
 import { SELECTORS, sleep } from '../lib/cdp.mjs'
 import { assertComposerHolds, waitForComposerReady } from '../lib/composer-ready.mjs'
+import { waitIdle } from '../lib/idle.mjs'
 import { frameHistogram, percentile } from '../lib/stats.mjs'
+import { completionAt, newRunId } from '../lib/turn-log.mjs'
 
 import { newChat } from './first-progress.mjs'
 
@@ -86,19 +86,10 @@ const threadHas = text => `(document.querySelector(${JSON.stringify(SELECTORS.th
 
 // The model's own completion time for this run's tool-heavy turn (epoch ms), matched by turn id;
 // the latest line when a retried stream logged the turn again.
-export function streamDoneAt(providerLog, turnId) {
-  if (!providerLog || !existsSync(providerLog)) {
-    return null
-  }
+export const streamDoneAt = (providerLog, turn) => completionAt(providerLog, turn, 'long-code')
 
-  const done = readFileSync(providerLog, 'utf8')
-    .split('\n')
-    .filter(line => line.trim())
-    .map(line => JSON.parse(line))
-    .findLast(entry => entry.turn === turnId && entry.replay === 'long-code')
-
-  return done ? done.done_t * 1000 : null
-}
+/** A mode's turn token (lib/turn-log.mjs): distinct across legs started in the same millisecond. */
+export const busyToken = mode => newRunId(mode)
 
 // Open chat B, then chat A with the tool-heavy turn; return their routes and titles.
 async function seedChats(cdp, token, { readyTimeoutMs }) {
@@ -204,20 +195,6 @@ const STOP_RECORDERS = `(() => {
 
 const RESET_PANE = `(() => { try { window.__PERF_DRIVE__.rightPaneReset() } catch {} return true })()`
 
-// No chat mid-turn: the quit guard's input. A run that returns while one is (chat A's turn settles a
-// few seconds after its last frame) leaves the next mode, or the harness's SIGTERM, facing a live
-// turn; Electron then holds the quit behind a "Keep Running" prompt nobody answers headless.
-const NO_WORK = `import('/src/store/session-states.ts').then(m => m.$workingSessionIds.get().length === 0)`
-
-async function settled(cdp, timeoutMs) {
-  try {
-    await waitFor(cdp, NO_WORK, timeoutMs, 'no chat mid-turn')
-
-    return true
-  } catch {
-    return false
-  }
-}
 
 const PINNED = `(() => {
   const v = document.querySelector(${JSON.stringify(SELECTORS.threadViewport)})
@@ -369,9 +346,21 @@ async function measure(cdp, mode, ctx) {
   }
 }
 
+// A mode hands back an idle app on every exit path (lib/idle.mjs): chat A's turn settles a few seconds
+// after its last frame, and a failure anywhere (a mid-run action, the post-measurement provider-log
+// read) would otherwise return with it live. The original error is the one that escapes.
 async function runMode(cdp, mode, opts) {
+  try {
+    return await measureMode(cdp, mode, opts)
+  } catch (error) {
+    await waitIdle(cdp, 90000)
+    throw error
+  }
+}
+
+async function measureMode(cdp, mode, opts) {
   const busy = mode === 'busy'
-  const token = `${mode}${Date.now().toString(36)}`
+  const token = busyToken(mode)
   const seeded = await seedChats(cdp, token, opts)
 
   if (busy) {
@@ -392,10 +381,6 @@ async function runMode(cdp, mode, opts) {
     const drained = await cdp.eval(TERMINAL_LINES)
     await cdp.eval(RESET_PANE)
     measured = measured && { ...measured, frames, keys, drained }
-
-    if (!measured) {
-      await settled(cdp, 90000) // a failed run still hands back an idle app (best effort)
-    }
   }
 
   await waitFor(cdp, threadHas(STREAM_END), 90000, 'chat A stream finished')
@@ -406,7 +391,7 @@ async function runMode(cdp, mode, opts) {
     await sleep(100)
     doneAt = streamDoneAt(opts.providerLog, token)
   }
-  if (!(await settled(cdp, 30000))) {
+  if (!(await waitIdle(cdp, 30000))) {
     throw new Error(`${mode}: a chat was still mid-turn 30 s after chat A's stream ended`)
   }
 

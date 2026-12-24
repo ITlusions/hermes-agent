@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -168,6 +169,12 @@ class ReplayBench:
         self.turns: dict[str, tuple[Replay, str, str, str]] = {}  # fixture -> (replay, platform, chat, message id)
 
     def __enter__(self) -> ReplayBench:
+        # Every run restarts at m-r1 / ANSWER1 / the same chats, and the gateway and fake platform reopen
+        # and replay whatever spool and home they find: a previous run's records would be read as this
+        # run's. Refuse instead of reusing (or deleting) them.
+        prior = [d for d in ("spool", "home") if (self.root / d).exists()]
+        if prior:
+            raise RuntimeError(f"{self.root} already holds a previous run ({', '.join(prior)}/); use a fresh directory")
         self.llm.start()
         self.gw = GatewayProcess(self.root, platforms=PLATFORMS, llm_base_url=self.llm.base_url,
                                  extra_config=EXTRA_CONFIG + self.extra_config)
@@ -234,7 +241,11 @@ class ReplayBench:
 
 
 def run_fixtures(root: Path) -> list[ProgressTimeline]:
-    with ReplayBench(root) as bench:
+    """Run every fixture in a fresh directory created beneath ``root``; earlier runs there are kept."""
+    root.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+    print(f"progress timeline run: {run_dir}", file=sys.stderr)
+    with ReplayBench(run_dir) as bench:
         cold = bench.turn("cold", "fk_tg", "c-tg")
         warm = bench.turn("warm", "fk_tg", "c-tg")
         bench.reconnect("fk_tg")

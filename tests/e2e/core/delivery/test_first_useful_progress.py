@@ -13,7 +13,9 @@ Contracts:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,8 +27,13 @@ pytestmark = pytest.mark.platforms("posix")  # POSIX process-group gateway harne
 
 
 @pytest.fixture(scope="module")
-def report(tmp_path_factory) -> dict[str, ProgressTimeline]:
-    return {t.fixture: t for t in run_fixtures(tmp_path_factory.mktemp("progress-gw"))}
+def report_root(tmp_path_factory):
+    return tmp_path_factory.mktemp("progress-gw")
+
+
+@pytest.fixture(scope="module")
+def report(report_root) -> dict[str, ProgressTimeline]:
+    return {t.fixture: t for t in run_fixtures(report_root)}
 
 
 @pytest.mark.parametrize("fixture", ["cold", "warm", "reconnect"])
@@ -187,3 +194,26 @@ def test_consecutive_turns_with_the_same_command_time_their_own_tool_line(tmp_pa
                  and replay.command in r.get("text", ""))
     assert warm.evidence_ms == round((tool_t - t0) * 1000), (warm, round((tool_t - t0) * 1000))
     assert warm.evidence_ms < 2000 <= warm.final_ms, warm  # the tool line, not the answer after the 2 s tool
+
+
+def test_a_second_report_into_the_same_root_times_only_its_own_turns(report, report_root):
+    # The standalone report run again with the same output root (its default included). Every run
+    # restarts at m-r1 / ANSWER1 / the same chats; the second must neither read the first's journal nor
+    # touch the caller's data.
+    (first_dir,) = sorted(report_root.glob("run-*"))
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in first_dir.rglob("*") if p.is_file() and "spool" in p.parts}
+    started = time.time()
+    second = {t.fixture: t for t in run_fixtures(report_root)}
+    (new_dir,) = [d for d in report_root.glob("run-*") if d != first_dir]
+    assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in before} == before  # first run kept as it was
+    # oracle: the second run's own cold inbound and the first ANSWER1 post after it, in its own journal
+    ops = read_jsonl(new_dir / "spool" / "ops.jsonl")
+    t0 = next(o["t"] for o in ops if o["op"] == "inbound" and o.get("message_id") == "m-r1")
+    final_t = next(r["t"] for r in read_jsonl(new_dir / "spool" / "platform.jsonl")
+                   if r["kind"] in ("post", "edit") and r["t"] >= t0 and "ANSWER1 the scripted result is ready" in r.get("text", ""))
+    cold = second["cold"]
+    assert t0 >= started, (t0, started)
+    assert cold.final_ms == round((final_t - t0) * 1000), (cold, round((final_t - t0) * 1000))
+    assert cold.delivery_stall_raw_ms is not None and cold.delivery_stall_raw_ms > -500, cold  # one clock domain
+    with pytest.raises(RuntimeError, match="previous run"):
+        ReplayBench(first_dir).__enter__()  # a directory holding a run is refused, never reused or wiped

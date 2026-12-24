@@ -115,7 +115,8 @@ turn and reports, per fixture, durations only:
   after it was acknowledged.
 
 Fixtures: `cold` (a new chat's first turn), `warm`, `reconnect` (right after the Reconnect action's
-re-dial) and opt-in `stalled` (the re-dialled socket holds the answer's frames `--hold-ms`).
+re-dial) and opt-in `stalled` (the re-dialled socket holds the turn's own answer frames `--hold-ms`; a
+sample whose hold never fired on that answer is rejected).
 Spend-free against a `just desktop-rig` leg, whose fake model replays `[replay:tool-first]`:
 
 ```bash

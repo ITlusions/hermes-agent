@@ -11,8 +11,9 @@
 //
 // Fixtures: `cold` (first turn of a new chat), `warm` (next turn in that chat), `reconnect` (a turn
 // right after the app re-dials its gateway, the Reconnect action's path). Opt-in `stalled`: the
-// re-dialled socket holds the answer's frames for `--hold-ms` (default 2500) after the model
-// finished, so the delay must land in paint_lag_ms, not in generation. A reconnect or stalled turn
+// re-dialled socket holds the turn's own answer frames (from the frame completing `--answer`) for
+// `--hold-ms` (default 2500) after the model finished, so the delay must land in paint_lag_ms, not in
+// generation; a stalled sample whose hold never fired is rejected. A reconnect or stalled turn
 // only counts after a real re-dial (a new socket opened and connected); with --provider-log every
 // turn must find its own completion.
 //
@@ -24,12 +25,12 @@
 //
 // Against another backend pass `--prompt`, `--evidence 'a|b'` and `--answer` for its own replay.
 
-import { existsSync, readFileSync } from 'node:fs'
-
 import { SELECTORS, sleep, typeIntoComposer } from '../lib/cdp.mjs'
 import { assertComposerHolds, waitForComposerReady } from '../lib/composer-ready.mjs'
+import { waitIdle } from '../lib/idle.mjs'
 import { progressTimeline } from '../lib/progress.mjs'
 import { summarize } from '../lib/stats.mjs'
+import { completionAt, newRunId, turnId } from '../lib/turn-log.mjs'
 
 const REPLAY = {
   prompt: 'time a tool-first turn [replay:tool-first]',
@@ -67,19 +68,10 @@ const recorder = (baseTurns, { evidence, answer }) => `(async () => {
 
 // This turn's completion (epoch ms) from the provider log, matched by its own turn id. A retried
 // answer request logs the same turn again; the latest line is the answer the window painted.
-export function generationDoneAt(providerLog, turnId) {
-  if (!providerLog || !existsSync(providerLog)) {
-    return null
-  }
+export const generationDoneAt = (providerLog, turn) => completionAt(providerLog, turn, 'answer')
 
-  const entry = readFileSync(providerLog, 'utf8')
-    .split('\n')
-    .filter(line => line.trim())
-    .map(line => JSON.parse(line))
-    .findLast(e => e.replay === 'answer' && e.turn === turnId)
-
-  return entry ? entry.done_t * 1000 : null
-}
+/** This scenario's run id (lib/turn-log.mjs): distinct across legs started in the same millisecond. */
+export const firstProgressRunId = () => newRunId('fp')
 
 // A new chat in main, by the New chat chord (session.new, mod+N). Clicking the sidebar's New chat
 // button once main holds a chat opens the draft as a tab instead (Advanced mode, HADESK-437) and
@@ -105,63 +97,112 @@ export async function newChat(cdp) {
   await sleep(500)
 }
 
-// Which inbound frame starts the stalled fixture's hold: only the measured turn's own answer. Its
-// session is the first one an event names after arming (every other chat is idle by then); answer
-// events (message.delta / message.complete) of that session accumulate text until the marker shows,
-// so a marker split across deltas still starts it. A session.active_list reply's previews, another
-// session's answer and the turn's own tool row never do. Self-contained: serialized into the page.
-export function holdGate(marker) {
-  let session = null
+// Which inbound frame starts the stalled fixture's hold: only the measured turn's own answer.
+// The measured session is bound from the app's own outbound frame that carries this turn's
+// `[turn:<id>]` tag (prompt.submit names its session_id), never from whichever event arrives first:
+// a global sessions.changed (session_id "") or another session's event can precede the turn's frames.
+// The trigger is the configured answer text, accumulated over that session's answer events
+// (message.delta / message.complete), so it is independent of the evidence markers and of a split
+// across deltas. `state` reports whether and when the hold fired: a stalled sample is only accepted
+// if it did. Self-contained: serialized into the page.
+export function holdGate(answer, turnTag) {
+  const state = { session: null, fired: false, firedAt: null, heldFrames: 0 }
   let text = ''
 
-  return data => {
-    let frame
-
+  const parse = data => {
     try {
-      frame = JSON.parse(data)
+      return JSON.parse(data)
     } catch {
-      return false
+      return null
+    }
+  }
+
+  const sessionOf = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 6) {
+      return null
     }
 
-    const params = frame && frame.method === 'event' ? frame.params : null
-
-    if (!params || typeof params.type !== 'string') {
-      return false
+    if (typeof node.session_id === 'string' && node.session_id && typeof node.text === 'string' && node.text.includes(turnTag)) {
+      return node.session_id
     }
 
-    session = session ?? params.session_id ?? null
+    for (const value of Object.values(node)) {
+      const found = sessionOf(value, depth + 1)
 
-    if (params.session_id !== session || (params.type !== 'message.delta' && params.type !== 'message.complete')) {
-      return false
+      if (found) {
+        return found
+      }
     }
 
-    const chunk = String((params.payload && params.payload.text) || '')
-    text = params.type === 'message.complete' ? text + '\n' + chunk : text + chunk
+    return null
+  }
 
-    return text.includes(marker)
+  return {
+    state,
+    sent(data) {
+      if (state.session === null && typeof data === 'string' && data.includes(turnTag)) {
+        state.session = sessionOf(parse(data), 0)
+      }
+    },
+    received(data) {
+      if (state.fired) {
+        return true
+      }
+
+      const frame = parse(data)
+      const params = frame && frame.method === 'event' ? frame.params : null
+
+      if (!state.session || !params || params.session_id !== state.session) {
+        return false
+      }
+
+      if (params.type !== 'message.delta' && params.type !== 'message.complete') {
+        return false
+      }
+
+      const chunk = String((params.payload && params.payload.text) || '')
+      text = params.type === 'message.complete' ? text + '\n' + chunk : text + chunk
+
+      if (text.includes(answer) || chunk.includes(answer)) {
+        state.fired = true
+        state.firedAt = Date.now()
+      }
+
+      return state.fired
+    }
   }
 }
 
 // The Reconnect action's path: re-dial the active gateway, then wait for the socket to open.
 // Returns how many WebSockets the renderer opened meanwhile and whether it came back connected,
 // proving a real re-dial. With
-// `holdMs`, the new socket holds every inbound frame from the measured turn's own answer event that
-// carries `holdFrom` (holdGate; order kept): a delivery stall AFTER the model finished. A plain redial restores it.
-async function redial(cdp, { holdMs = 0, holdFrom = '' } = {}) {
+// `holdMs`, the new socket holds every inbound frame from the measured turn's own answer (holdGate,
+// bound by `turnTag`; order kept): a delivery stall AFTER the model finished. window.__FP_HOLD__
+// reports the gate. A plain redial restores it.
+async function redial(cdp, { holdMs = 0, answer = '', turnTag = '' } = {}) {
   return cdp.eval(`(async () => {
     const Native = window.WebSocket
     const holdMs = ${Number(holdMs)}
-    const holdFrom = ${JSON.stringify(holdFrom)}
+    const answer = ${JSON.stringify(answer)}
+    const turnTag = ${JSON.stringify(turnTag)}
     let opened = 0
+    window.__FP_HOLD__ = null
     const withHold = ws => {
       let held = false
-      const gate = (${holdGate.toString()})(holdFrom)
+      const gate = (${holdGate.toString()})(answer, turnTag)
+      window.__FP_HOLD__ = gate.state
+      const send = ws.send.bind(ws)
+      ws.send = data => {
+        try { gate.sent(data) } catch {}
+        return send(data)
+      }
       const seen = new WeakSet()
       const wrap = handler => function (event) {
         // one gate step per frame, however many handlers see it
-        if (!held && !seen.has(event) && window.__FIRST_PROGRESS__?.armed === true && typeof event.data === 'string') {
+        if (!seen.has(event) && typeof event.data === 'string') {
           seen.add(event)
-          held = gate(event.data)
+          if (!held && window.__FIRST_PROGRESS__?.armed === true) held = gate.received(event.data)
+          if (held) gate.state.heldFrames += 1
         }
         if (held) setTimeout(() => handler.call(this, event), holdMs)
         else handler.call(this, event)
@@ -176,7 +217,7 @@ async function redial(cdp, { holdMs = 0, holdFrom = '' } = {}) {
       construct(target, args) {
         opened += 1
         const ws = new target(...args)
-        return holdMs > 0 && holdFrom ? withHold(ws) : ws
+        return holdMs > 0 && answer && turnTag ? withHold(ws) : ws
       }
     })
     try {
@@ -269,29 +310,48 @@ export default {
       throw new Error('the stalled fixture needs --provider-log: paint lag is measured against the model finishing')
     }
 
-    const runId = Date.now().toString(36)
+    const runId = firstProgressRunId()
     let n = 0
 
     for (let round = 0; round < rounds; round++) {
       await newChat(cdp)
 
       for (const fixture of fixtures) {
-        if (fixture === 'reconnect' || fixture === 'stalled') {
-          const hold = fixture === 'stalled' ? { holdMs: Number(opts['hold-ms'] ?? 2500), holdFrom: evidence[evidence.length - 1] } : {}
-          const dial = await redial(cdp, hold)
-          redials.push({ fixture, ...dial })
-
-          if (dial.opened < 1 || !dial.connected) {
-            throw new Error(`${fixture}: the gateway re-dial did not open and connect a new socket (${JSON.stringify(dial)})`)
-          }
-        }
-
         n += 1
-        byFixture[fixture].push(await turn(cdp, turnOpts, `fp${runId}${n}`))
+        const id = turnId(runId, n)
+        const stalled = fixture === 'stalled'
 
-        if (fixture === 'stalled') {
-          const dial = await redial(cdp)
-          redials.push({ fixture: 'stalled-restore', ...dial })
+        try {
+          if (fixture === 'reconnect' || stalled) {
+            const hold = stalled ? { holdMs: Number(opts['hold-ms'] ?? 2500), answer, turnTag: `[turn:${id}]` } : {}
+            const dial = await redial(cdp, hold)
+            redials.push({ fixture, ...dial })
+
+            if (dial.opened < 1 || !dial.connected) {
+              throw new Error(`${fixture}: the gateway re-dial did not open and connect a new socket (${JSON.stringify(dial)})`)
+            }
+          }
+
+          const timeline = await turn(cdp, turnOpts, id)
+
+          if (stalled) {
+            timeline.hold = await cdp.eval('window.__FP_HOLD__ ? { ...window.__FP_HOLD__ } : null')
+
+            if (!timeline.hold?.fired) {
+              throw new Error(`stalled: the hold never fired on turn ${id}'s own answer, so no delay was applied (${JSON.stringify(timeline.hold)})`)
+            }
+          }
+
+          byFixture[fixture].push(timeline)
+        } catch (error) {
+          await waitIdle(cdp, 90000) // hand back an idle app whatever failed; the original error escapes
+          throw error
+        } finally {
+          if (stalled) {
+            // the held socket must never outlive its turn, also when the turn or its log read threw
+            const dial = await redial(cdp).catch(error => ({ error: String(error?.message ?? error) }))
+            redials.push({ fixture: 'stalled-restore', ...dial })
+          }
         }
       }
     }

@@ -3,12 +3,13 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { waitForComposerReady } from './perf/lib/composer-ready.mjs'
 import { progressTimeline } from './perf/lib/progress.mjs'
-import { brokenState, missingLoad, send, streamDoneAt, writesShown } from './perf/scenarios/busy-workspace.mjs'
-import { generationDoneAt, holdGate } from './perf/scenarios/first-progress.mjs'
+import { brokenState, busyToken, missingLoad, send, streamDoneAt, writesShown } from './perf/scenarios/busy-workspace.mjs'
+import { firstProgressRunId, generationDoneAt, holdGate } from './perf/scenarios/first-progress.mjs'
+import { turnId } from './perf/lib/turn-log.mjs'
 import { makeTerminalReader } from '../src/app/right-sidebar/terminal/buffer.ts'
 
 const SUBMIT = 1_000_000
@@ -276,25 +277,83 @@ describe('busy workspace typing gate', () => {
 
 describe('stalled fixture hold trigger', () => {
   const event = (type, session, payload) => JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type, session_id: session, payload } })
+  const ANSWER = 'REPLAY-ANSWER the tool-first replay finished and the result is ready.'
+  const TAG = '[turn:fpmjju5zwb1a2b3c4d-2]'
+  const submit = (session, tag = TAG) =>
+    JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'prompt.submit', params: { session_id: session, text: `${tag} time a tool-first turn`, submission_id: 'u1' } })
+  // the measured session S: tool row, then its answer split across deltas, then complete
+  const own = [event('tool.start', 'S', { name: 'terminal' }), event('tool.complete', 'S', { name: 'terminal' }),
+    event('message.delta', 'S', { text: 'REPLAY-ANSWER the tool-first replay fin' }),
+    event('message.delta', 'S', { text: 'ished and the result is ready.' }), event('message.complete', 'S', { text: ANSWER })]
+  const run = (gate, inbound) => inbound.map(f => gate.received(f))
 
-  it("starts only on the measured turn's own answer, even split across deltas", () => {
-    const gate = holdGate('REPLAY-ANSWER')
-    const frames = [
-      event('tool.start', 's-now', { name: 'terminal' }),                       // the turn's session, first event
-      JSON.stringify({ jsonrpc: '2.0', id: 7, result: { sessions: [{ id: 's-old', preview: 'REPLAY-ANSWER old' }] } }),
-      event('message.delta', 's-old', { text: 'REPLAY-ANSWER from another chat' }),
-      event('tool.complete', 's-now', { name: 'terminal' }),
-      event('message.delta', 's-now', { text: 'REPLAY-AN' }),
-      event('message.delta', 's-now', { text: 'SWER the result' })
-    ]
+  it.each([
+    ['a global sessions.changed (session_id "")', event('sessions.changed', '')],
+    ['another session\'s event', event('message.start', 'F', {})],
+    ['another session\'s answer naming the marker', event('message.delta', 'F', { text: ANSWER })],
+    ['a session.active_list reply previewing an old answer', JSON.stringify({ jsonrpc: '2.0', id: 7, result: { sessions: [{ id: 'old', preview: ANSWER }] } })]
+  ])('binds the measured session from its own submit, whatever arrives first: %s', (_, first) => {
+    const gate = holdGate(ANSWER, TAG)
+    gate.sent(submit('S'))
 
-    expect(frames.map(gate)).toEqual([false, false, false, false, false, true])
+    expect(run(gate, [first, ...own])).toEqual([false, false, false, false, true, true])
+    expect(gate.state).toMatchObject({ session: 'S', fired: true })
   })
 
-  it('starts on message.complete when no delta carried the marker', () => {
-    const gate = holdGate('REPLAY-ANSWER')
+  it('fires on the answer, independent of the evidence markers (a tool-only --evidence changes nothing)', () => {
+    // C9 passed evidence[last] ("sleep 2" with --evidence 'sleep 2') as the trigger; the gate now takes the answer
+    const gate = holdGate(ANSWER, TAG)
+    gate.sent(submit('S'))
 
-    expect([event('message.start', 's1'), event('message.complete', 's1', { text: 'REPLAY-ANSWER done' })].map(gate))
-      .toEqual([false, true])
+    expect(run(gate, own).indexOf(true)).toBe(3)
+  })
+
+  it('never fires, and says so, when no outbound frame named this turn', () => {
+    const gate = holdGate(ANSWER, TAG)
+    gate.sent(submit('S', '[turn:another-run-1]'))
+
+    expect(run(gate, own)).toEqual([false, false, false, false, false])
+    expect(gate.state).toMatchObject({ session: null, fired: false })
+  })
+})
+
+describe('turn ids across legs sharing one provider log', () => {
+  const NOW = 1_766_570_000_123
+  const TURN_TAG = /^[A-Za-z0-9_-]{1,64}$/
+
+  it('mints distinct ids for runs started in the same millisecond, and each run reads its own completion', () => {
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(NOW)
+    let a, b, busyA, busyB
+
+    try {
+      a = turnId(firstProgressRunId(), 1)
+      b = turnId(firstProgressRunId(), 1)
+      busyA = busyToken('busy')
+      busyB = busyToken('busy')
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(a).not.toBe(b)
+    expect(busyA).not.toBe(busyB)
+    for (const id of [a, b, busyA, busyB]) expect(id).toMatch(TURN_TAG)
+
+    // A finishes, B finishes before A reads; A's answer is then retried (same id, latest line wins)
+    const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+    const line = (turn, replay, doneT) => JSON.stringify({ turn, replay, done_t: doneT })
+    writeFileSync(log, [line(a, 'answer', 100), line(busyA, 'long-code', 200), line(b, 'answer', 101.5), line(busyB, 'long-code', 203),
+      line(a, 'answer', 100.25), ''].join('\n'))
+
+    expect(generationDoneAt(log, a)).toBe(100_250)
+    expect(generationDoneAt(log, b)).toBe(101_500)
+    expect(streamDoneAt(log, busyA)).toBe(200_000)
+    expect(streamDoneAt(log, busyB)).toBe(203_000)
+  })
+
+  it('reports a malformed provider log instead of reading around it', () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+    writeFileSync(log, '{"turn": "x", "replay": "answer", "done_t": 1}\n{"broken": \n')
+
+    expect(() => generationDoneAt(log, 'x')).toThrow(SyntaxError)
   })
 })
